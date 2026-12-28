@@ -99,7 +99,7 @@ https://10.8.1.69 {
 5. Access control에 `provider=external`, `endpoint=https://10.8.1.69` 설정 + `/tunnel/start`
 6. Access `/status`가 `connected`가 될 때까지 대기
 
-`start-hub.sh`는 Access provider가 `external`+enabled이고 Caddyfile이 있으면 Caddy를 자동 재기동하고, `stop-hub.sh`는 Caddy도 함께 정지한다.
+`start-hub.sh`는 Access provider가 `external`+enabled이고 Caddyfile이 있으면 Caddy를 자동 재기동하고, `stop-hub.sh`는 Caddy도 함께 정지한다. 현재 허브와 Caddy는 부팅 자동 기동을 위해 systemd --user `momo-hub.service`로 관리된다(자세한 내용 [systemd-user.md](systemd-user.md)).
 
 ### ufw / 443 충돌 확인
 

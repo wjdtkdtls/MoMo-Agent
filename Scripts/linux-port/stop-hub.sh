@@ -4,6 +4,8 @@ set -euo pipefail
 DATA_DIR="${MOMO_DATA_DIR:-$HOME/workspace/momo-data}"
 DATA_DIR="${DATA_DIR/#\~/$HOME}"
 LOG_DIR="$DATA_DIR/runtime/linux-port"
+mkdir -p "$LOG_DIR"
+touch "$LOG_DIR/stopping"
 
 for name in caddy speech access gateway; do
   file="$LOG_DIR/$name.pid"

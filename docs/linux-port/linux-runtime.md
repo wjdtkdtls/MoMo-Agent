@@ -143,6 +143,16 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 12초 지연은 오디오가 더 들어오지 않을 때 창을 닫는 `window_flush_silence_seconds=12` 설정과 ASR 호출 시간 때문이다. 실제 시계/폰이 지속적으로 청크를 보내는 경우와 별개다.
 
+### 3.6 systemd --user 자동 기동
+
+- 유닛: `~/.config/systemd/user/momo-hub.service` (저장소 `Scripts/linux-port/momo-hub.service`)
+- 설치: `Scripts/linux-port/install-systemd-user.sh --now`
+- `enabled`, `active (running)`, `Linger=yes`
+- cgroup에 gateway/dsh/Access/speech bridge/Caddy/슈퍼바이저가 모두 포함됨
+- `systemctl --user stop` → 443/8765~8769 모두 내려가고 `inactive`; `systemctl --user start` → 8765/8769 health, HTTPS `/pair/identity`, Access `agent_online=true`/tunnel `connected` 모두 정상
+- speech bridge 프로세스를 kill → 5초 내 슈퍼바이저 감지 → systemd `Restart=always`(RestartSec=3)로 새 MainPID 기동 → 전체 서비스 정상
+- 실제 재부팅은 아직 미실시(enable+linger+stop/start+장애 재기동으로 검증). 상세는 [systemd-user.md](systemd-user.md).
+
 ## 4. Swift 툴체인 조사
 
 허브에는 Swift가 필요 없지만, 향후 리눅스 네이티브 도구를 만들 때의 제약을 확인하기 위해 `/tmp/swift/usr/bin/swift` 6.0으로 패키지를 프로브했다. 기존 파일은 건드리지 않고 `/tmp` 사본에서 실험했다.
@@ -168,7 +178,7 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 - iPhone 앱이 `capabilities`의 `momo_connection.direct_endpoints`를 받아 실제 경로 전환에 쓰는지 (external HTTPS에서 `base_url`/`data_url`이 채워지는 것 자체는 확인)
 - APNs 푸시, 커넥터(메일/Feishu), life illustrations, 예약 작업의 실제 실행
 - liveness/재시작 후 자동 복구(재페어링 없이 reconnect)
-- systemd 서비스화 및 부팅 자동 시작
+- 실제 재부팅 후 자동 기동(유닛 enable+linger 및 stop/start/장애 재기동은 검증, 리부트는 미실시)
 
 ## 6. 테스트 후 데이터 상태
 

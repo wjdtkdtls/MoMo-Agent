@@ -1,0 +1,17 @@
+[Unit]
+Description=MoMo Agent Linux hub (gateway, context, access, speech bridge, Caddy)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/wjdtkdtls/workspace/momo-agent
+Environment=MOMO_HUB_SUPERVISE=1
+ExecStart=/home/wjdtkdtls/workspace/momo-agent/Scripts/linux-port/start-hub.sh
+ExecStop=/home/wjdtkdtls/workspace/momo-agent/Scripts/linux-port/stop-hub.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

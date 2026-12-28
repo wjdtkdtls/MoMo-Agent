@@ -41,7 +41,11 @@ Scripts/linux-port/pair_check.py
 #    기존 baby-photos/cert.pem + key.pem 재사용 (새 CA/프로파일 배포 없음)
 Scripts/linux-port/https-ingress.sh up
 
-# 6) QR 초대 → TestFlight 앱(자체 서버 모드)에서 스캔 → 6자리 코드 승인
+# 6) 부팅 자동 기동 (systemd --user unit, Caddy 포함, Restart=always)
+#    현재 수동 허브를 내리고 systemd 서비스로 전환한다
+Scripts/linux-port/install-systemd-user.sh --now
+
+# 7) QR 초대 → TestFlight 앱(자체 서버 모드)에서 스캔 → 6자리 코드 승인
 Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 ```
 
@@ -55,6 +59,7 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 | [iphone-testflight-hub.md](iphone-testflight-hub.md) | TestFlight iPhone 앱의 페어링·검증·필요 엔드포인트와 허브 최소 노출 경로 |
 | [vpn-https.md](vpn-https.md) | WireGuard VPN 경로: 기존 자체 서명 인증서 재사용 IP SAN HTTPS(A) vs relay(B), Caddy/ufw/페어링 검증 |
 | [linux-runtime.md](linux-runtime.md) | 이 머신에서 실제 실행한 명령, 포트, 로그, 검증 결과, Swift 툴체인 조사 |
+| [systemd-user.md](systemd-user.md) | systemd --user 유닛(`momo-hub.service`) 상시화, linger, stop/start·장애 재기동 검증 |
 | [speech-pipeline.md](speech-pipeline.md) | BuzzASR / MOSS CPU·ONNX 대안, 화자분리, `MacSpeechHTTPServer` 호환 계약 |
 | [web-ui-plan.md](web-ui-plan.md) | Mac SwiftUI 대체 웹 UI 범위와 MVP 단계, 사용할 API |
 
@@ -62,8 +67,10 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 
 | 파일 | 역할 |
 | --- | --- |
-| [start-hub.sh](../../Scripts/linux-port/start-hub.sh) | 게이트웨이(`P`), Access(`P+2`/`P+3`), BuzzASR 브리지(`P+4`)를 없으면 기동. 이미 정상인 포트는 건드리지 않음 |
-| [stop-hub.sh](../../Scripts/linux-port/stop-hub.sh) | `start-hub.sh`가 띄운 프로세스만 PID 파일로 종료 |
+| [start-hub.sh](../../Scripts/linux-port/start-hub.sh) | 게이트웨이(`P`), Access(`P+2`/`P+3`), BuzzASR 브리지(`P+4`), Caddy(443)를 없으면 기동. `MOMO_HUB_SUPERVISE=1`이면 foreground 감시(systemd용) |
+| [stop-hub.sh](../../Scripts/linux-port/stop-hub.sh) | `start-hub.sh`가 띄운 프로세스만 PID 파일로 종료(Caddy 포함). systemd ExecStop에서도 사용 |
+| [install-systemd-user.sh](../../Scripts/linux-port/install-systemd-user.sh) | `momo-hub.service`를 `~/.config/systemd/user`에 설치, enable, linger, `--now`로 전환 |
+| [momo-hub.service](../../Scripts/linux-port/momo-hub.service) | systemd --user 유닛 템플릿 (`ExecStart=start-hub.sh`, `ExecStop=stop-hub.sh`, `Restart=always`) |
 | [invite.py](../../Scripts/linux-port/invite.py) | Access control API로 페어링 초대 생성, QR PNG(`qrencode`), 대기 중인 기기 승인 |
 | [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백 또는 `--base https://...` HTTPS 경로로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |
 | [speech_bridge_buzz.py](../../Scripts/linux-port/speech_bridge_buzz.py) | BuzzASR + 에너지 VAD + `/internal/v1/embed`(cmp170hx :12302 호출, 로컬 모델 fallback)를 제공하는 스파이크 브리지 |
@@ -93,5 +100,5 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 1. **iPhone 노출 (확정: 도메인/RouterOS 변경/Tailscale 미사용)**: 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로만 `10.8.1.69`에 붙는다. `https://10.8.1.69:443`에 기존 `baby-photos/cert.pem`(CN=10.8.1.69, SAN IP:10.8.1.69, 2027-02-28 만료)을 재사용한다. 이미 iPhone과 리눅스 trust store에 신뢰되어 프로파일 배포가 필요 없고, 포트포워딩/외부 인바운드도 없다. 실제 iPhone 페어링은 사용자 확인으로 성공했고, 화자 등록 실기기 재시도가 남아 있다. 자세한 내용은 [vpn-https.md](vpn-https.md).
 2. **화자/임베딩**: 스파이크 브리지는 모든 구간을 `S01`로 두고 `/embed`를 501로 돌려준다. 화자 분리·화자 프로필·음성인식 등록이 필요하면 [speech-pipeline.md](speech-pipeline.md)의 MOSS ONNX 또는 ReDimNet2+ ONNX가 다음 단계다.
 3. **CoreML 품질**: BuzzASR은 한국어 전용으로 알려져 있으나 이번 스파이크에서는 영어 샘플 1건으로 계약만 검증했다. 한국어·다화자·긴 오디오 품질 비교는 별도 실측이 필요하다.
-4. **프로세스 관리**: Mac 앱이 런타임 수명, 업데이트, 알림, 권한을 관리한다. 리눅스에서는 `start-hub.sh`/`nohup` 또는 이후 systemd user 서비스로 대체해야 한다.
+4. **프로세스 관리**: `momo-hub.service`(systemd --user)를 enable+linger하여 부팅 자동 기동·장애 재시동을 구성했다. 자세한 검증과 `systemctl --user` 사용법은 [systemd-user.md](systemd-user.md).
 5. **라이선스**: 원본은 AGPL-3.0. 이 스파이크의 추가 파일도 같은 저장소 라이선스를 따른다. 외부 모델/도구(MOSS Apache-2.0 등)의 라이선스는 배포 전에 별도로 확인한다.

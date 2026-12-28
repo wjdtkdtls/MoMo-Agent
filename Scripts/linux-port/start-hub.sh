@@ -23,6 +23,7 @@ CONTROL_PORT=$((PORT + 3))
 SPEECH_PORT=$((PORT + 4))
 KEY="$(cat "$DATA_DIR/api-key")"
 mkdir -p "$LOG_DIR"
+rm -f "$LOG_DIR/stopping"
 
 wait_for() {
   local name="$1" url="$2" header="${3:-}" tries="${4:-60}"
@@ -90,3 +91,27 @@ echo "speech bridge    http://127.0.0.1:$SPEECH_PORT"
 echo "logs             $LOG_DIR"
 echo
 echo "Next: create a QR invite with Scripts/linux-port/invite.py"
+
+if [ "${MOMO_HUB_SUPERVISE:-0}" = "1" ]; then
+  monitor_names=(gateway access)
+  [ "$START_SPEECH" = "1" ] && monitor_names+=(speech)
+  [ -f "$LOG_DIR/caddy.pid" ] && monitor_names+=(caddy)
+  trap 'exit 0' TERM INT
+  echo "Supervising: ${monitor_names[*]}"
+  while true; do
+    sleep 5 &
+    wait $! || true
+    if [ -f "$LOG_DIR/stopping" ]; then
+      echo "Stop requested via stop-hub.sh"
+      exit 0
+    fi
+    for name in "${monitor_names[@]}"; do
+      file="$LOG_DIR/$name.pid"
+      pid="$(cat "$file" 2>/dev/null || true)"
+      if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+        echo "supervised process '$name' exited; letting systemd restart the hub" >&2
+        exit 1
+      fi
+    done
+  done
+fi
