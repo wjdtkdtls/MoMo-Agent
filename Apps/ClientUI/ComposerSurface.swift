@@ -1630,17 +1630,14 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
                 self?.handleKeyboardFrame(endFrame: nil, duration: 0, curveRaw: 7, isHiding: true)
             }
         }
-        let textFieldBegin = center.addObserver(forName: UITextField.textDidBeginEditingNotification, object: nil, queue: .main) { [weak self] note in
+        let didShow = center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.handleInlineFieldFocus(note.object as? UIView)
+                guard let self, self.isViewVisible, self.keyboardOverlapFromBottom >= 120,
+                      self.inlineKeyboardResponder() != nil else { return }
+                self.scrollFocusedInlineFieldIntoView(animated: true)
             }
         }
-        let textViewBegin = center.addObserver(forName: UITextView.textDidBeginEditingNotification, object: nil, queue: .main) { [weak self] note in
-            MainActor.assumeIsolated {
-                self?.handleInlineFieldFocus(note.object as? UIView)
-            }
-        }
-        keyboardObservers = [willShow, willChange, willHide, didHide, textFieldBegin, textViewBegin]
+        keyboardObservers = [willShow, willChange, willHide, didHide, didShow]
     }
 
     private func isComposerOwningKeyboard() -> Bool {
@@ -1663,13 +1660,6 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
 
     private func hasKeyboardFocusResponder() -> Bool {
         isComposerOwningKeyboard() || inlineKeyboardResponder() != nil
-    }
-
-    private func handleInlineFieldFocus(_ field: UIView?) {
-        guard isViewVisible, view.window != nil, let field,
-              let scrollView = bridge?.transcriptScrollView,
-              field.isDescendant(of: scrollView) else { return }
-        scheduleFocusedInlineFieldReveal(animated: true)
     }
 
     private func scheduleFocusedInlineFieldReveal(animated: Bool) {
