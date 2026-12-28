@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# HTTPS ingress for the WireGuard VPN path (no Tailscale): Caddy on the hub LAN IP
-# terminates TLS for one public domain and proxies to Access on 127.0.0.1:<P+2>.
+# HTTPS ingress for the WireGuard VPN path.
+# Default (no domain, no public inbound / no port forwarding): a private CA + certificate
+# with SAN IP:10.8.1.69, Caddy on https://10.8.1.69:443, reverse proxy to Access on
+# 127.0.0.1:<P+2>. ufw allows :443 from 10.32.0.0/24 (WireGuard VPN) and 10.8.1.0/24 (LAN).
 #
 # Usage:
-#   MOMO_DOMAIN=hub.example.com MOMO_TLS_CERT=/path/fullchain.pem MOMO_TLS_KEY=/path/privkey.pem \
-#     Scripts/linux-port/https-ingress.sh up
-#   MOMO_DOMAIN=hub.example.com MOMO_CADDY_DNS='cloudflare {env.CF_API_TOKEN}' \
-#     Scripts/linux-port/https-ingress.sh up          # Caddy built with the DNS provider module
-#   MOMO_DOMAIN=momo.test MOMO_SELF_SIGNED=1 Scripts/linux-port/https-ingress.sh up   # local curl only
+#   Scripts/linux-port/make-private-ca.sh                 # create CA/server cert, trust CA on host
+#   Scripts/linux-port/https-ingress.sh up                # Caddy https://10.8.1.69:443
 #   Scripts/linux-port/https-ingress.sh down|status
 #
-# DNS-01 Caddyfile examples for MOMO_CADDY_DNS:
+# Optional modes (kept for later; domain is not required):
+#   MOMO_HOST=hub.example.com MOMO_TLS_CERT=... MOMO_TLS_KEY=... Scripts/linux-port/https-ingress.sh up
+#   MOMO_HOST=hub.example.com MOMO_CADDY_DNS='duckdns {env.DUCKDNS_API_TOKEN}' \
+#     Scripts/linux-port/https-ingress.sh up
+# DNS-01 Caddyfile lines for MOMO_CADDY_DNS:
+#   duckdns {env.DUCKDNS_API_TOKEN}
 #   cloudflare {env.CF_API_TOKEN}
-#   route53 {env.AWS_ACCESS_KEY_ID} {env.AWS_SECRET_ACCESS_KEY} ...
-# Build/download a Caddy that includes the module (or see Scripts/linux-port/install-caddy-dns.sh).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -30,10 +32,12 @@ if [ -f "${MOMO_CADDY_ENV_FILE:-$LOG_DIR/caddy.env}" ]; then
   . "${MOMO_CADDY_ENV_FILE:-$LOG_DIR/caddy.env}"
   set +a
 fi
-DOMAIN="${MOMO_DOMAIN:-}"
 BIND="${MOMO_BIND:-10.8.1.69}"
+HOST="${MOMO_HOST:-${MOMO_DOMAIN:-$BIND}}"
 HTTPS_PORT="${MOMO_HTTPS_PORT:-443}"
 ACTION="${1:-up}"
+VPN_CIDR="${MOMO_VPN_CIDR:-10.32.0.0/24}"
+LAN_CIDR="${MOMO_LAN_CIDR-10.8.1.0/24}"
 
 read -r PORT < <(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$DATA_DIR/connection.json")
 ACCESS_PORT=$((PORT + 2))
@@ -41,11 +45,13 @@ CONTROL_PORT=$((PORT + 3))
 KEY="$(cat "$DATA_DIR/api-key")"
 CADDY="${MOMO_CADDY_BIN:-$(command -v caddy || true)}"
 
+is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+
 endpoint() {
   if [ "$HTTPS_PORT" = "443" ]; then
-    printf 'https://%s' "$DOMAIN"
+    printf 'https://%s' "$HOST"
   else
-    printf 'https://%s:%s' "$DOMAIN" "$HTTPS_PORT"
+    printf 'https://%s:%s' "$HOST" "$HTTPS_PORT"
   fi
 }
 
@@ -74,13 +80,12 @@ if [ "$ACTION" = "status" ]; then
   else
     echo "caddy not running"
   fi
-  [ -n "$DOMAIN" ] && echo "endpoint=$(endpoint)"
-  ss -ltn 2>/dev/null | grep ":$HTTPS_PORT " || true
+  echo "endpoint=$(endpoint)"
+  ss -ltnp 2>/dev/null | grep ":$HTTPS_PORT " || true
   exit 0
 fi
 
 [ "$ACTION" = "up" ] || { echo "usage: $0 up|down|status" >&2; exit 2; }
-[ -n "$DOMAIN" ] || { echo "MOMO_DOMAIN is required" >&2; exit 1; }
 [ -n "$CADDY" ] || { echo "caddy not found; run Scripts/linux-port/install-caddy-dns.sh" >&2; exit 1; }
 mkdir -p "$TLS_DIR"
 
@@ -88,61 +93,39 @@ CERT="${MOMO_TLS_CERT:-}"
 KEYFILE="${MOMO_TLS_KEY:-}"
 CADDY_DNS="${MOMO_CADDY_DNS:-}"
 CA_FILE="${MOMO_CA_FILE:-}"
+MODE="private"
 
 if [ -n "$CADDY_DNS" ]; then
+  MODE="dns"
   provider="${CADDY_DNS%% *}"
   if ! "$CADDY" list-modules 2>/dev/null | grep -qx "dns.providers.$provider"; then
     echo "Caddy at $CADDY lacks dns.providers.$provider; install a custom Caddy build" >&2
     exit 1
   fi
-elif [ -n "$CERT" ] && [ -n "$KEYFILE" ]; then
+elif [ -n "$CERT" ] || [ -n "$KEYFILE" ]; then
+  MODE="file"
   if [ ! -r "$CERT" ] || [ ! -r "$KEYFILE" ]; then
-    echo "Cannot read MOMO_TLS_CERT/MOMO_TLS_KEY; run as a user that can read them or copy them to $TLS_DIR" >&2
+    echo "Set both MOMO_TLS_CERT and MOMO_TLS_KEY (readable by this user)" >&2
     exit 1
   fi
-elif [ "${MOMO_SELF_SIGNED:-0}" = "1" ]; then
-  CERT="$TLS_DIR/selfsigned.crt"
-  KEYFILE="$TLS_DIR/selfsigned.key"
-  CA_FILE="$TLS_DIR/selfsigned-ca.crt"
-  if ! openssl x509 -in "$CERT" -noout -checkend 86400 >/dev/null 2>&1 \
-     || ! openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | grep -q "DNS:$DOMAIN"; then
-    openssl req -x509 -newkey rsa:2048 -nodes -days 60 \
-      -subj "/CN=MoMo Local Test CA" -addext "basicConstraints=critical,CA:TRUE" \
-      -addext "keyUsage=critical,keyCertSign,cRLSign" \
-      -keyout "$TLS_DIR/selfsigned-ca.key" -out "$CA_FILE" >/dev/null 2>&1
-    cat >"$TLS_DIR/server.cnf" <<EOF
-[req]
-distinguished_name=dn
-req_extensions=req_ext
-prompt=no
-[dn]
-CN=$DOMAIN
-[req_ext]
-subjectAltName=DNS:$DOMAIN
-extendedKeyUsage=serverAuth
-keyUsage=critical,digitalSignature,keyEncipherment
-EOF
-    openssl req -new -newkey rsa:2048 -nodes -keyout "$KEYFILE" -out "$TLS_DIR/server.csr" \
-      -config "$TLS_DIR/server.cnf" >/dev/null 2>&1
-    openssl x509 -req -in "$TLS_DIR/server.csr" -CA "$CA_FILE" -CAkey "$TLS_DIR/selfsigned-ca.key" \
-      -CAcreateserial -days 60 -out "$CERT" -extensions req_ext -extfile "$TLS_DIR/server.cnf" >/dev/null 2>&1
-    chmod 600 "$TLS_DIR"/*.key
-    echo "Generated self-signed test certificate for $DOMAIN (CA: $CA_FILE)"
-  fi
 else
-  echo "Set MOMO_TLS_CERT+MOMO_TLS_KEY, MOMO_CADDY_DNS, or MOMO_SELF_SIGNED=1" >&2
-  exit 1
+  "$REPO/Scripts/linux-port/make-private-ca.sh"
+  CERT="$TLS_DIR/server.crt"
+  KEYFILE="$TLS_DIR/server.key"
+  CA_FILE="$TLS_DIR/ca.crt"
 fi
 
-if ! getent ahostsv4 "$DOMAIN" | awk '{print $1}' | grep -qx "$BIND"; then
-  echo "warning: $DOMAIN does not resolve to $BIND on this host; add it to hEX DNS static or /etc/hosts" >&2
+if ! is_ipv4 "$HOST"; then
+  if ! getent ahostsv4 "$HOST" | awk '{print $1}' | grep -qx "$BIND"; then
+    echo "warning: $HOST does not resolve to $BIND on this host" >&2
+  fi
 fi
 
 PORT_SUFFIX=""
 [ "$HTTPS_PORT" = "443" ] || PORT_SUFFIX=":$HTTPS_PORT"
 {
   printf '{\n\tadmin off\n\tauto_https disable_redirects\n\tpersist_config off\n}\n'
-  printf 'https://%s%s {\n\tbind %s\n' "$DOMAIN" "$PORT_SUFFIX" "$BIND"
+  printf 'https://%s%s {\n\tbind %s\n' "$HOST" "$PORT_SUFFIX" "$BIND"
   if [ -n "$CADDY_DNS" ]; then
     if [ -n "${MOMO_EMAIL:-}" ]; then
       printf '\ttls %s {\n\t\tdns %s\n\t}\n' "$MOMO_EMAIL" "$CADDY_DNS"
@@ -162,12 +145,14 @@ echo $! >"$PIDFILE"
 
 CURL_TLS=()
 [ -n "$CA_FILE" ] && [ -r "$CA_FILE" ] && CURL_TLS=(--cacert "$CA_FILE")
+CURL_RESOLVE=()
+if ! is_ipv4 "$HOST"; then CURL_RESOLVE=(--resolve "$HOST:$HTTPS_PORT:$BIND"); fi
 for _ in $(seq 1 40); do
-  if curl -fsS -m 3 "${CURL_TLS[@]}" --resolve "$DOMAIN:$HTTPS_PORT:$BIND" \
+  if curl -fsS -m 3 "${CURL_TLS[@]}" "${CURL_RESOLVE[@]}" \
       "$(endpoint)/pair/identity" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
-if ! curl -fsS -m 3 "${CURL_TLS[@]}" --resolve "$DOMAIN:$HTTPS_PORT:$BIND" \
+if ! curl -fsS -m 3 "${CURL_TLS[@]}" "${CURL_RESOLVE[@]}" \
     "$(endpoint)/pair/identity" >/dev/null 2>&1; then
   echo "HTTPS proxy did not answer at $(endpoint); see $LOGFILE" >&2
   tail -20 "$LOGFILE" >&2 || true
@@ -175,12 +160,14 @@ if ! curl -fsS -m 3 "${CURL_TLS[@]}" --resolve "$DOMAIN:$HTTPS_PORT:$BIND" \
 fi
 echo "HTTPS proxy is up at $(endpoint) -> 127.0.0.1:$ACCESS_PORT"
 
-# ufw: only the reverse proxy port is exposed to VPN/LAN; Access itself stays on loopback.
+# ufw: only the reverse proxy port is exposed, and only to WireGuard VPN (plus LAN).
 if command -v ufw >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-  sudo -n ufw allow from "${MOMO_VPN_CIDR:-10.32.0.0/24}" to any port "$HTTPS_PORT" proto tcp \
+  sudo -n ufw allow from "$VPN_CIDR" to any port "$HTTPS_PORT" proto tcp \
     comment 'MoMo hub HTTPS (WireGuard VPN)' >/dev/null 2>&1 || true
-  sudo -n ufw allow from "${MOMO_LAN_CIDR:-10.8.1.0/24}" to any port "$HTTPS_PORT" proto tcp \
-    comment 'MoMo hub HTTPS (LAN)' >/dev/null 2>&1 || true
+  if [ -n "$LAN_CIDR" ]; then
+    sudo -n ufw allow from "$LAN_CIDR" to any port "$HTTPS_PORT" proto tcp \
+      comment 'MoMo hub HTTPS (LAN)' >/dev/null 2>&1 || true
+  fi
 fi
 
 # Point Access at the external HTTPS endpoint and wait for its loopback probe to succeed.
@@ -199,11 +186,21 @@ if curl -fsS -m 3 -H "Authorization: Bearer $KEY" "http://127.0.0.1:$CONTROL_POR
   if [ "$state" = "connected" ]; then
     echo "Access external tunnel is connected: $(endpoint)"
   else
-    echo "warning: Access tunnel state is '$state' (probe needs local DNS for $DOMAIN and a trusted cert)" >&2
-    echo "         for self-signed tests, trust $CA_FILE on this host and restart Access" >&2
+    echo "warning: Access tunnel state is '$state'" >&2
+    if [ "$MODE" = "private" ]; then
+      echo "         private CA is $CA_FILE; restart Access after it is trusted:" >&2
+      echo "         Scripts/linux-port/stop-hub.sh && Scripts/linux-port/start-hub.sh" >&2
+    else
+      echo "         check local DNS for $HOST and that its certificate is trusted" >&2
+    fi
   fi
 else
   echo "Access control is not running; start the hub, then run this script again" >&2
 fi
 
+if [ "$MODE" = "private" ]; then
+  echo "Private CA: $CA_FILE"
+  echo "iPhone profile: $TLS_DIR/momo-hub-ca.mobileconfig"
+  echo "iPhone: install the profile, then Settings > General > About > Certificate Trust Settings > enable full trust."
+fi
 echo "Create a phone invitation with: Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300"

@@ -155,7 +155,7 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 ## 5. 리눅스에서 아직 확인하지 않은 것
 
-- 실제 TestFlight iPhone으로 WireGuard VPN + 공인 도메인 HTTPS 페어링/전송 (테스트 도메인+사설 CA로 HTTPS 경로는 [vpn-https.md](vpn-https.md)에서 로컬 검증)
+- 실제 TestFlight iPhone으로 WireGuard VPN + 사설 CA/IP SAN HTTPS(`https://10.8.1.69`) 페어링/전송 (HTTPS 경로는 [vpn-https.md](vpn-https.md)에서 로컬 검증)
 - m4a/AAC 등 실제 Watch/iPhone 오디오 청크 디코드 (ffmpeg가 있으므로 가능할 것으로 보지만 실청크 미검증)
 - 한국어 음성 품질, 다화자 분리, 화자 임베딩/음성 지문
 - iPhone 앱이 `capabilities`의 `momo_connection.direct_endpoints`를 받아 실제 경로 전환에 쓰는지 (external HTTPS에서 `base_url`/`data_url`이 채워지는 것 자체는 확인)
