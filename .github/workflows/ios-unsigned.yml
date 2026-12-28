@@ -77,6 +77,13 @@ jobs:
           bash Scripts/build-tailscale-kit.sh
           rm -rf Vendor/TailscaleKit/Build/{macos,ios,simulator} Vendor/TailscaleKit/Build/libtailscale-*.a Vendor/TailscaleKit/libtailscale*.a
 
+      - name: Save TailscaleKit cache
+        if: success() && steps.cache-tailscale.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
+          key: ios-unsigned-tailscale-macos26-${{ hashFiles('Vendor/TailscaleKit/go.mod', 'Vendor/TailscaleKit/go.sum', 'Scripts/build-tailscale-kit.sh', 'Vendor/TailscaleKit/**/*.go', 'Vendor/TailscaleKit/swift/**') }}
+
       - name: Cache SherpaOnnx native frameworks
         id: cache-sherpa
         uses: actions/cache@v4
@@ -89,6 +96,13 @@ jobs:
         run: |
           uv run --no-project --python 3.14 python Native/SpeechVendor/prepare-runtime.py \
             --scratch-directory "$RUNNER_TEMP/speech-runtime"
+
+      - name: Save SherpaOnnx cache
+        if: success() && steps.cache-sherpa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Vendor/SherpaOnnx/Binaries
+          key: ios-unsigned-sherpa-macos26-${{ hashFiles('Native/SpeechVendor/runtime-manifest.json', 'Native/SpeechVendor/build-coreml-runtime.py', 'Native/SpeechVendor/runtime-build-provenance.json', 'Native/SpeechVendor/prepare-runtime.py') }}
 
       - name: Archive unsigned iOS app
         id: build
