@@ -14,7 +14,7 @@ Mac 앱 없이 리눅스에서 **Python 게이트웨이 + Context 서버 + Acces
 - `AudioSetAST`/MOSS CoreML 대신 BuzzASR(`10.8.1.70:12301`)을 `MacSpeechHTTPServer` 계약으로 감싼 브리지로 오디오 청크 업로드 → VAD → 전사 → `sources`/`spans` 저장까지 end-to-end 통과
 - 리눅스 Swift 6.0으로는 현재 Swift 패키지들이 그대로 빌드되지 않음(툴체인 6.2 필요, CoreML 패키지는 Apple 전용). **허브 자체에는 Swift가 필요 없다.**
 
-아직 없는 것: 실제 iPhone의 루트 CA 신뢰/페어링(HTTPS·페어링 경로는 로컬 curl로 검증 완료), CoreML 수준의 다화자/화자임베딩/어쿠스틱 태깅, 웹 UI.
+아직 없는 것: 실제 iPhone의 WireGuard VPN 경유 페어링(HTTPS·페어링 경로는 로컬 curl로 검증 완료), CoreML 수준의 다화자/화자임베딩/어쿠스틱 태깅, 웹 UI.
 
 ## 빠른 시작
 
@@ -26,26 +26,21 @@ uv run --no-project --python 3.14 Apps/MacApp/Runtime/momo_agent.py init --data-
 # profile/config.yaml, profile/.env (OPENAI_API_KEY) 설정 후
 uv run --no-project --python 3.14 Apps/MacApp/Runtime/momo_agent.py prepare --data-dir ~/workspace/momo-data
 
-# 2) 사설 CA + SAN IP:10.8.1.69 서버 인증서 생성, 리눅스 시스템 trust 등록,
-#    8106 설치 페이지 디렉터리에도 배포 (도메인/DNS-01/ACME 없음)
-#    ※ 허브가 이미 떠 있다면 CA 등록 후 stop-hub.sh && start-hub.sh로 Access를 재시작
-MOMO_INSTALL_SITE_DIR=/home/wjdtkdtls/workspace/dayhack-clone/install-site \
-  Scripts/linux-port/make-private-ca.sh
-
-# 3) 허브 기동 (게이트웨이 + Access + BuzzASR 브리지)
+# 2) 허브 기동 (게이트웨이 + Access + BuzzASR 브리지)
 Scripts/linux-port/start-hub.sh
 
-# 4) 로컬 루프백 페어링 계약 자가검증 (iPhone과 같은 HTTP 경로, 테스트 기기 자동 승인/폐기)
+# 3) 로컬 루프백 페어링 계약 자가검증 (iPhone과 같은 HTTP 경로, 테스트 기기 자동 승인/폐기)
 Scripts/linux-port/pair_check.py
 
-# 5) Caddy HTTPS https://10.8.1.69:443 -> Access 127.0.0.1:8767, Access external 연결
+# 4) Caddy HTTPS https://10.8.1.69:443 -> Access 127.0.0.1:8767, Access external 연결
+#    기존 baby-photos/cert.pem + key.pem 재사용 (새 CA/프로파일 배포 없음)
 Scripts/linux-port/https-ingress.sh up
 
 # 6) QR 초대 → TestFlight 앱(자체 서버 모드)에서 스캔 → 6자리 코드 승인
 Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 ```
 
-WireGuard VPN 경로의 전체 설계·사설 CA/IP SAN/ufw/iPhone 프로파일/검증 결과는 [vpn-https.md](vpn-https.md)에 정리했다. iPhone에는 8106 페이지의 `momo-hub-ca.mobileconfig`(또는 `.crt`)를 설치하고 인증서 신뢰 설정에서 전체 신뢰를 켜야 한다. 실제 iPhone TestFlight 스캔은 아직 미검증이다. iPhone 앱이 받는 세 가지 연결 방식은 [iphone-testflight-hub.md](iphone-testflight-hub.md)에 정리했다.
+WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결과는 [vpn-https.md](vpn-https.md)에 정리했다. 기존 `baby-photos/cert.pem`이 이미 iPhone과 리눅스 trust store에 등록되어 있어 새 CA/프로파일 배포나 8106 페이지 수정이 필요 없다. 실제 iPhone TestFlight 스캔은 아직 미검증이다. iPhone 앱이 받는 세 가지 연결 방식은 [iphone-testflight-hub.md](iphone-testflight-hub.md)에 정리했다.
 
 ## 문서 지도
 
@@ -53,7 +48,7 @@ WireGuard VPN 경로의 전체 설계·사설 CA/IP SAN/ufw/iPhone 프로파일/
 | --- | --- |
 | [mac-only-inventory.md](mac-only-inventory.md) | 남은 Mac 전용 코드/모델/서비스 목록과 리눅스 대체 경로 |
 | [iphone-testflight-hub.md](iphone-testflight-hub.md) | TestFlight iPhone 앱의 페어링·검증·필요 엔드포인트와 허브 최소 노출 경로 |
-| [vpn-https.md](vpn-https.md) | WireGuard VPN 경로: 사설 CA + IP SAN HTTPS(A) vs relay(B), Caddy/ufw/iPhone CA 프로파일/페어링 검증 |
+| [vpn-https.md](vpn-https.md) | WireGuard VPN 경로: 기존 자체 서명 인증서 재사용 IP SAN HTTPS(A) vs relay(B), Caddy/ufw/페어링 검증 |
 | [linux-runtime.md](linux-runtime.md) | 이 머신에서 실제 실행한 명령, 포트, 로그, 검증 결과, Swift 툴체인 조사 |
 | [speech-pipeline.md](speech-pipeline.md) | BuzzASR / MOSS CPU·ONNX 대안, 화자분리, `MacSpeechHTTPServer` 호환 계약 |
 | [web-ui-plan.md](web-ui-plan.md) | Mac SwiftUI 대체 웹 UI 범위와 MVP 단계, 사용할 API |
@@ -67,8 +62,8 @@ WireGuard VPN 경로의 전체 설계·사설 CA/IP SAN/ufw/iPhone 프로파일/
 | [invite.py](../../Scripts/linux-port/invite.py) | Access control API로 페어링 초대 생성, QR PNG(`qrencode`), 대기 중인 기기 승인 |
 | [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백 또는 `--base https://...` HTTPS 경로로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |
 | [speech_bridge_buzz.py](../../Scripts/linux-port/speech_bridge_buzz.py) | BuzzASR + 에너지 VAD로 `/internal/v1/*`를 제공하는 스파이크 브리지 |
-| [make-private-ca.sh](../../Scripts/linux-port/make-private-ca.sh) | 사설 CA(10년)와 SAN IP:10.8.1.69 서버 인증서(825일)·iOS `.mobileconfig` 생성, 시스템 trust 등록, 8106 배포(선택) |
-| [https-ingress.sh](../../Scripts/linux-port/https-ingress.sh) | Caddy를 `https://10.8.1.69:443`에 띄워 Access `127.0.0.1:8767`로 프록시하고 Access external tunnel 연결 + ufw 443 규칙 |
+| [make-private-ca.sh](../../Scripts/linux-port/make-private-ca.sh) | (선택 fallback) 사설 CA와 SAN IP:10.8.1.69 서버 인증서·iOS `.mobileconfig` 생성. 현재는 기존 `baby-photos` 인증서를 재사용하므로 호출하지 않음 |
+| [https-ingress.sh](../../Scripts/linux-port/https-ingress.sh) | 기존 `baby-photos/cert.pem`+`key.pem`으로 Caddy를 `https://10.8.1.69:443`에 띄워 Access `127.0.0.1:8767`로 프록시 + Access external tunnel 연결 + ufw 443 규칙 |
 | [install-caddy-dns.sh](../../Scripts/linux-port/install-caddy-dns.sh) | (선택지) DNS-01 provider 모듈이 포함된 Caddy를 `/usr/local/bin/caddy`에 설치 + 443 바인딩 capability 설정 |
 | [expose-tailnet.sh](../../Scripts/linux-port/expose-tailnet.sh) | (미사용 선택지) 호스트 Tailscale IP의 `:8767`을 포워딩하고 Access를 embedded-tailscale 상태로 유지 |
 
@@ -86,7 +81,7 @@ WireGuard VPN 경로의 전체 설계·사설 CA/IP SAN/ufw/iPhone 프로파일/
 
 ## 주요 리스크와 다음 결정
 
-1. **iPhone 노출 (확정: 도메인/RouterOS 변경/Tailscale 미사용)**: 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로만 `10.8.1.69`에 붙는다. `https://10.8.1.69:443`에 사설 CA + IP SAN 인증서를 쓰고, iPhone에 루트 CA 프로파일을 설치해 신뢰시킨다. 포트포워딩/외부 인바운드 없음. 실제 iPhone 프로파일 신뢰와 스캔만 남아 있다. 자세한 내용은 [vpn-https.md](vpn-https.md).
+1. **iPhone 노출 (확정: 도메인/RouterOS 변경/Tailscale 미사용)**: 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로만 `10.8.1.69`에 붙는다. `https://10.8.1.69:443`에 기존 `baby-photos/cert.pem`(CN=10.8.1.69, SAN IP:10.8.1.69, 2027-02-28 만료)을 재사용한다. 이미 iPhone과 리눅스 trust store에 신뢰되어 프로파일 배포가 필요 없고, 포트포워딩/외부 인바운드도 없다. 실제 iPhone 스캔만 남아 있다. 자세한 내용은 [vpn-https.md](vpn-https.md).
 2. **화자/임베딩**: 스파이크 브리지는 모든 구간을 `S01`로 두고 `/embed`를 501로 돌려준다. 화자 분리·화자 프로필·음성인식 등록이 필요하면 [speech-pipeline.md](speech-pipeline.md)의 MOSS ONNX 또는 ReDimNet2+ ONNX가 다음 단계다.
 3. **CoreML 품질**: BuzzASR은 한국어 전용으로 알려져 있으나 이번 스파이크에서는 영어 샘플 1건으로 계약만 검증했다. 한국어·다화자·긴 오디오 품질 비교는 별도 실측이 필요하다.
 4. **프로세스 관리**: Mac 앱이 런타임 수명, 업데이트, 알림, 권한을 관리한다. 리눅스에서는 `start-hub.sh`/`nohup` 또는 이후 systemd user 서비스로 대체해야 한다.

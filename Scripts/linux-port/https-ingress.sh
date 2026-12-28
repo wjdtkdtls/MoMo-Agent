@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # HTTPS ingress for the WireGuard VPN path.
-# Default (no domain, no public inbound / no port forwarding): a private CA + certificate
-# with SAN IP:10.8.1.69, Caddy on https://10.8.1.69:443, reverse proxy to Access on
-# 127.0.0.1:<P+2>. ufw allows :443 from 10.32.0.0/24 (WireGuard VPN) and 10.8.1.0/24 (LAN).
+# Default (no domain, no public inbound / no port forwarding): reuse the existing
+# self-signed cert for 10.8.1.69 already trusted by the iPhone and the Linux store:
+#   $HOME/.openclaw/workspace/baby-photos/cert.pem + key.pem
+# Caddy listens on https://10.8.1.69:443 and reverse proxies to Access on 127.0.0.1:<P+2>.
+# ufw allows :443 from 10.32.0.0/24 (WireGuard VPN) and 10.8.1.0/24 (LAN).
 #
 # Usage:
-#   Scripts/linux-port/make-private-ca.sh                 # create CA/server cert, trust CA on host
-#   Scripts/linux-port/https-ingress.sh up                # Caddy https://10.8.1.69:443
+#   Scripts/linux-port/https-ingress.sh up                # reuse existing cert, Caddy https://10.8.1.69:443
 #   Scripts/linux-port/https-ingress.sh down|status
 #
 # Optional modes (kept for later; domain is not required):
 #   MOMO_HOST=hub.example.com MOMO_TLS_CERT=... MOMO_TLS_KEY=... Scripts/linux-port/https-ingress.sh up
+#   MOMO_TLS_CERT=/other/cert.pem MOMO_TLS_KEY=/other/key.pem Scripts/linux-port/https-ingress.sh up
 #   MOMO_HOST=hub.example.com MOMO_CADDY_DNS='duckdns {env.DUCKDNS_API_TOKEN}' \
 #     Scripts/linux-port/https-ingress.sh up
+# If the default existing cert is not found, make-private-ca.sh is used as a fallback.
 # DNS-01 Caddyfile lines for MOMO_CADDY_DNS:
 #   duckdns {env.DUCKDNS_API_TOKEN}
 #   cloudflare {env.CF_API_TOKEN}
@@ -44,6 +47,8 @@ ACCESS_PORT=$((PORT + 2))
 CONTROL_PORT=$((PORT + 3))
 KEY="$(cat "$DATA_DIR/api-key")"
 CADDY="${MOMO_CADDY_BIN:-$(command -v caddy || true)}"
+DEFAULT_CERT="${MOMO_SHARED_CERT:-$HOME/.openclaw/workspace/baby-photos/cert.pem}"
+DEFAULT_KEY="${MOMO_SHARED_KEY:-$HOME/.openclaw/workspace/baby-photos/key.pem}"
 
 is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
 
@@ -108,6 +113,10 @@ elif [ -n "$CERT" ] || [ -n "$KEYFILE" ]; then
     echo "Set both MOMO_TLS_CERT and MOMO_TLS_KEY (readable by this user)" >&2
     exit 1
   fi
+elif [ -r "$DEFAULT_CERT" ] && [ -r "$DEFAULT_KEY" ]; then
+  MODE="file"
+  CERT="$DEFAULT_CERT"
+  KEYFILE="$DEFAULT_KEY"
 else
   "$REPO/Scripts/linux-port/make-private-ca.sh"
   CERT="$TLS_DIR/server.crt"
@@ -202,5 +211,7 @@ if [ "$MODE" = "private" ]; then
   echo "Private CA: $CA_FILE"
   echo "iPhone profile: $TLS_DIR/momo-hub-ca.mobileconfig"
   echo "iPhone: install the profile, then Settings > General > About > Certificate Trust Settings > enable full trust."
+else
+  echo "TLS certificate: $CERT"
 fi
 echo "Create a phone invitation with: Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300"

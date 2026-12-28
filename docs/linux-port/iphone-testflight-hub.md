@@ -157,35 +157,32 @@ iPhone 연결에는 `push-gateway.json`이나 APNs가 없어도 된다. 푸시 �
 
 ## 4. 이 리눅스 머신에서 TestFlight 앱을 붙이는 최소 경로
 
-방향 확정(2026-12-28): **Tailscale 미사용, 도메인 미사용, RouterOS 변경 없음, 포트포워딩 없음.** iPhone은 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로만 `10.8.1.69`에 접근한다. 따라서 현재 주 경로는 **A. 사설 CA + IP SAN 인증서로 `https://10.8.1.69:443` HTTPS(`network` 없음)**다. 상세 설계/스크립트/검증은 [vpn-https.md](vpn-https.md)에 있다.
+방향 확정(2026-12-28): **Tailscale 미사용, 도메인 미사용, RouterOS 변경 없음, 포트포워딩 없음.** iPhone은 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로만 `10.8.1.69`에 접근한다. 현재 주 경로는 **A. 기존 `baby-photos/cert.pem`(CN=10.8.1.69, SAN IP:10.8.1.69)을 재사용한 `https://10.8.1.69:443` HTTPS(`network` 없음)**다. 상세 설계/스크립트/검증은 [vpn-https.md](vpn-https.md)에 있다.
 
-### 4.1 채택: WireGuard VPN + 사설 CA + IP SAN HTTPS (`network` 없음)
+### 4.1 채택: WireGuard VPN + 기존 인증서 재사용 IP SAN HTTPS (`network` 없음)
 
-1. `Scripts/linux-port/make-private-ca.sh`로 사설 CA + `SAN IP:10.8.1.69` 서버 인증서를 만들고, CA를 리눅스 시스템 trust에 등록한다.
+1. 별도 CA/프로파일 생성은 필요 없다. 기존 `/home/wjdtkdtls/.openclaw/workspace/baby-photos/cert.pem` + `key.pem`(self-signed, `SAN IP:10.8.1.69`, 2027-02-28 만료)을 Caddy `tls`에 그대로 쓴다. 이 인증서는 이미 아기사진관 1226 HTTPS용으로 iPhone에 설치·신뢰되어 있고, 리눅스 trust store(`/usr/local/share/ca-certificates/internal-10-8-1-69.crt`)에도 등록되어 있다.
 2. `Scripts/linux-port/https-ingress.sh up`으로 Caddy를 `https://10.8.1.69:443`에 띄워 Access `127.0.0.1:8767`로 프록시하게 한다. ufw 443은 `10.32.0.0/24`와 `10.8.1.0/24`만 허용한다.
-3. iPhone에는 8106 설치 페이지의 루트 CA 프로파일(`momo-hub-ca.mobileconfig` 또는 `momo-hub-ca.crt`)을 설치하고 `설정 > 일반 > 정보 > 인증서 신뢰 설정`에서 `MoMo Hub Root CA` 전체 신뢰를 켠다. (`URLSession` 기본 신뢰 사용, 앱의 커스텀 핀닝 없음 — 실기기 확인 필요.)
+3. iPhone은 이미 기존 인증서를 신뢰하고 있으므로 프로파일 설치 없이 바로 붙으면 된다. (`URLSession` 기본 신뢰 사용, 앱의 커스텀 핀닝 없음 — 실기기 확인 필요.)
 
 ```sh
 Scripts/linux-port/start-hub.sh
-MOMO_INSTALL_SITE_DIR=/home/wjdtkdtls/workspace/dayhack-clone/install-site \
-  Scripts/linux-port/make-private-ca.sh
 Scripts/linux-port/https-ingress.sh up
 ```
 
-   - `make-private-ca.sh`는 CA 10년, 서버 인증서 825일, SAN `IP:10.8.1.69`, iOS용 `.mobileconfig`를 생성하고 CA를 시스템 trust에 등록한다.
-   - `https-ingress.sh`는 Caddyfile(`flush_interval -1`) 생성 → Caddy 기동 → Access를 `external`/`https://10.8.1.69`로 설정 → probe `connected`까지 대기한다.
+   - `https-ingress.sh`는 기존 cert/key를 기본으로 선택해 Caddyfile(`tls .../cert.pem .../key.pem`, `flush_interval -1`)을 생성 → Caddy 기동 → Access를 `external`/`https://10.8.1.69`로 설정 → probe `connected`까지 대기한다.
    - Caddy는 `10.8.1.69:443`만 쓰고 `:80`은 잡지 않는다. 포트포워딩/공인 인바운드는 없다.
 4. `Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300`으로 QR과 6자리 코드를 만든다. 페이로드의 `endpoint`는 `https://10.8.1.69`이고 `network`/`relay_code`/path가 없다.
 5. iPhone에서 WireGuard VPN을 켜고 MoMo Agent TestFlight 앱의 연결 메뉴에서 **"자체 서버"**(more → 自建服务器)를 선택한 뒤 QR을 스캔한다. 앱의 6자리 코드가 스크립트 표시와 같은지 확인하고 승인한다.
 6. 앱이 승인 후 `connection`을 받고 `GET /v1/capabilities`와 `GET /context/v1/status`를 검증해 연결된다.
 
-이 머신에서의 로컬 검증 결과(사설 CA, `https://10.8.1.69`):
+이 머신에서의 로컬 검증 결과(기존 `baby-photos` 인증서, `https://10.8.1.69`):
 
 - Caddy `10.8.1.69:443` → Access `127.0.0.1:8767` 프록시, Access `external` 상태 `connected`
 - 초대 payload `endpoint=https://10.8.1.69`, `network` 없음
 - HTTPS로 `pair/requests` → 승인 → approved connection, `pair_check.py --base https://10.8.1.69` PASS
 - HTTPS snapshot 200, SSE `text/event-stream` 200, `/context/v1/status` 200
-- **실제 iPhone에서 루트 CA 신뢰/페어링, 실제 WireGuard 클라이언트(10.32.0.x) 접근은 아직 미검증.**
+- **실제 iPhone 페어링, 실제 WireGuard 클라이언트(10.32.0.x) 접근은 아직 미검증.**
 
 ### 4.2 선택지: Tailscale embedded (`network: "tailscale"`, 현재 미사용)
 
@@ -193,7 +190,7 @@ Scripts/linux-port/https-ingress.sh up
 
 ### 4.3 검토 후 보류: relay
 
-`Deploy/relay`(Go 서버, Docker/Cloudflare Worker 제공)와 hub 쪽 `NativeRelayHost`가 필요하다. `Deploy/relay` 서버는 이 머신 Docker에서 빌드되고 `/healthz`가 정상 응답했지만, 리눅스용 relay 호스트(WSS 루프)가 Swift에만 있어 미이식이다. VPN 경로에서는 A보다 구성요소가 많아 보류한다. 상세 비교는 [vpn-https.md](vpn-https.md) 8절.
+`Deploy/relay`(Go 서버, Docker/Cloudflare Worker 제공)와 hub 쪽 `NativeRelayHost`가 필요하다. `Deploy/relay` 서버는 이 머신 Docker에서 빌드되고 `/healthz`가 정상 응답했지만, 리눅스용 relay 호스트(WSS 루프)가 Swift에만 있어 미이식이다. VPN 경로에서는 A보다 구성요소가 많아 보류한다. 상세 비교는 [vpn-https.md](vpn-https.md)의 B안 절.
 
 ### 4.4 LAN(`network: "lan"`)
 
