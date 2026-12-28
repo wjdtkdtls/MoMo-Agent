@@ -5,7 +5,7 @@ DATA_DIR="${MOMO_DATA_DIR:-$HOME/workspace/momo-data}"
 DATA_DIR="${DATA_DIR/#\~/$HOME}"
 LOG_DIR="$DATA_DIR/runtime/linux-port"
 
-for name in speech access gateway; do
+for name in caddy speech access gateway; do
   file="$LOG_DIR/$name.pid"
   [ -f "$file" ] || continue
   pid="$(cat "$file")"

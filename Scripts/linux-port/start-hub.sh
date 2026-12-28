@@ -63,6 +63,24 @@ if [ "$START_SPEECH" = "1" ]; then
   fi
 fi
 
+if [ "${MOMO_START_HTTPS:-1}" = "1" ] && [ -f "$LOG_DIR/Caddyfile" ] \
+   && [ -f "$DATA_DIR/access/provider.json" ] \
+   && python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); sys.exit(0 if p.get("provider")=="external" and p.get("enabled") is True else 1)' \
+      "$DATA_DIR/access/provider.json"; then
+  if [ -f "${MOMO_CADDY_ENV_FILE:-$LOG_DIR/caddy.env}" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "${MOMO_CADDY_ENV_FILE:-$LOG_DIR/caddy.env}"
+    set +a
+  fi
+  CADDY="${MOMO_CADDY_BIN:-$(command -v caddy || true)}"
+  if [ -n "$CADDY" ] && { [ ! -f "$LOG_DIR/caddy.pid" ] || ! kill -0 "$(cat "$LOG_DIR/caddy.pid")" 2>/dev/null; }; then
+    nohup "$CADDY" run --config "$LOG_DIR/Caddyfile" --adapter caddyfile >>"$LOG_DIR/caddy.log" 2>&1 &
+    echo $! >"$LOG_DIR/caddy.pid"
+    echo "HTTPS ingress started from $LOG_DIR/Caddyfile"
+  fi
+fi
+
 echo
 echo "gateway API      http://127.0.0.1:$PORT (api-key in $DATA_DIR/api-key)"
 echo "context/data API http://127.0.0.1:$DATA_PORT"

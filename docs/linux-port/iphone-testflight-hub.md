@@ -157,39 +157,47 @@ iPhone 연결에는 `push-gateway.json`이나 APNs가 없어도 된다. 푸시 �
 
 ## 4. 이 리눅스 머신에서 TestFlight 앱을 붙이는 최소 경로
 
-현재 `10.8.1.69`에는 Tailscale CLI가 설치되어 있지 않았고, 공인 인증서가 있는 HTTPS 도메인도 없다. 앱을 수정하지 않고 바로 쓰는 최소 경로는 **Tailscale embedded**다.
+방향 변경(2026-12-28 추가 지시): **Tailscale을 쓰지 않는다.** iPhone은 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로 `10.8.1.69`에 접근한다. 따라서 현재 주 경로는 **A. 공인 도메인 + 신뢰 HTTPS 리버스프록시(`network` 없음)**다. 상세 설계/스크립트/검증은 [vpn-https.md](vpn-https.md)에 있다.
 
-### 4.1 권장: Tailscale embedded (`network: "tailscale"`)
+### 4.1 채택: WireGuard VPN + 공인 도메인 HTTPS (`network` 없음)
 
-1. 리눅스에 Tailscale을 설치하고, iPhone 앱에 로그인한 것과 같은 Tailnet 계정으로 `tailscale up` 한다.
-2. 허브를 띄운다: `Scripts/linux-port/start-hub.sh`
-3. 다른 터미널에서 `Scripts/linux-port/expose-tailnet.sh`를 실행한다.
-   - 호스트 Tailnet IP(`100.x.y.z`):8767을 `127.0.0.1:8767`로 `socat` 포워딩
-   - Access provider를 `embedded`로 설정하고 `/tunnel/embedded`를 15초마다 report
-4. `Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300`을 실행한다. 출력된 QR을 TestFlight 앱(기본 Tailscale 로그인 경로)에서 스캔한다.
-   - 앱에 6자리 코드가 표시되면 스크립트에 표시된 코드와 같은지 확인하고 승인한다(`--yes`면 자동 승인, 평소에는 직접 확인).
-5. 앱이 승인 후 자동으로 capabilities/status를 검증하고 연결된다. 서버에서는 `GET /pair/identity`, `GET /v1/capabilities`, `GET /context/v1/status`가 200이면 된다.
+1. hEX(`10.8.1.1`)의 DNS static에 `hub.example.com → 10.8.1.69`를 추가한다(예: `/ip dns static add name=hub.example.com address=10.8.1.69`). VPN 클라이언트들이 hEX DNS를 쓰도록 한다. `10.8.1.69`의 DNS 서버도 `10.8.1.1`이므로 Access 서버의 자체 probe도 이 레코드를 해석한다.
+2. ufw에서 VPN/LAN의 443을 허용한다(스크립트가 추가함): `10.32.0.0/24`, `10.8.1.0/24`.
+3. 공인 도메인의 Let's Encrypt 인증서를 DNS-01로 준비하고, Caddy를 `10.8.1.69:443`에 띄운다.
 
-검증 결과:
-
-- Access embedded 상태에 `http://100.100.100.100:8767`을 report했을 때 초대 payload에 `"network":"tailscale"`이 포함되는 것 확인.
-- `/pair/identity`, `/v1/capabilities`, `/context/v1/status`, snapshot, sources는 loopback으로 실제 통과.
-- **실제 Tailscale/TCP 포워딩과 아이폰 스캔은 이 머신에 Tailscale이 없어 미검증.**
-
-### 4.2 대안: 공인 HTTPS (`network` 없음)
-
-자체 서명 인증서는 `URLSession`이 신뢰하지 않는다. Caddy/nginx + 신뢰 가능한 인증서로 `https://<hub-domain>`을 `127.0.0.1:8767`로 리버스 프록시하면(SSE 버퍼링 끄기), Access control에서 `tunnel/configure`로 `provider: "external"`, `endpoint: "https://<hub-domain>"`을 설정하고 `tunnel/start` → `invite.py --qr ...` 한다.
-
-```http
-POST /tunnel/configure  {"provider":"external","endpoint":"https://hub.example.com"}
-POST /tunnel/start
+```sh
+Scripts/linux-port/start-hub.sh
+# DNS-01 provider 모듈이 포함된 Caddy 설치(예: Cloudflare)
+Scripts/linux-port/install-caddy-dns.sh github.com/caddy-dns/cloudflare
+# credential은 0600 파일에 두고 https-ingress.sh가 Caddy 환경으로 넘긴다
+umask 077; printf 'CF_API_TOKEN=%s\n' '<token>' > ~/workspace/momo-data/runtime/linux-port/caddy.env
+MOMO_DOMAIN=hub.example.com MOMO_EMAIL=you@example.com \
+  MOMO_CADDY_DNS='cloudflare {env.CF_API_TOKEN}' \
+  Scripts/linux-port/https-ingress.sh up
 ```
 
-초대에는 `network`가 없고, iPhone 앱에서는 "자체 서버" 모드를 선택해야 한다. Tailscale 계정이 필요 없다는 장점이 있지만 도메인/인증서/방화벽이 필요하다.
+   - 스크립트는 Caddyfile 생성(`flush_interval -1`로 SSE 대응) → `caddy validate` → Caddy 기동 → Access control을 `external`/`https://hub.example.com`으로 설정 → Access의 probe가 `connected`가 될 때까지 대기한다.
+   - Caddy `:80`은 사용하지 않는다(`auto_https disable_redirects`). 기존 nginx `:80` 유지.
+   - 인증서는 DNS-01이므로 공개 A 레코드/포트 포워딩이 필요 없다.
+4. `Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300`으로 QR과 6자리 코드를 만든다. 페이로드의 `endpoint`는 `https://hub.example.com`이고 `network`/`relay_code`가 없다.
+5. iPhone에서 WireGuard VPN을 켜고 MoMo Agent TestFlight 앱의 연결 메뉴에서 **"자체 서버"**(more → 自建服务器)를 선택한 뒤 QR을 스캔한다. 앱의 6자리 코드가 스크립트 표시와 같은지 확인하고 승인한다.
+6. 앱이 승인 후 `connection`을 받고 `GET /v1/capabilities`와 `GET /context/v1/status`를 검증해 연결된다.
 
-### 4.3 보류: relay
+이 머신에서의 로컬 검증 결과(테스트 도메인 `momo.test`, 사설 CA):
 
-`Deploy/relay`(Node/Cloudflare)와 `NativeRelayHost`가 필요하다. Python `relay_crypto.py`는 이미 프로토콜을 갖고 있지만 WebSocket 호스트 루프가 Swift에 있어 리눅스 포트가 필요하다. 이번 스파이크 범위 밖.
+- Caddy `10.8.1.69:443` → Access `127.0.0.1:8767` 프록시, Access `external` 상태 `connected`
+- 초대 payload `endpoint=https://momo.test`, `network` 없음
+- HTTPS로 `pair/requests` → 승인 → approved connection, `pair_check.py --base https://momo.test --cafile ...` PASS
+- HTTPS snapshot 200, SSE `text/event-stream` 200, `/context/v1/status` 200
+- **실제 도메인/공인 인증서/hEX DNS static/실제 iPhone·WireGuard 클라이언트는 아직 미검증.**
+
+### 4.2 선택지: Tailscale embedded (`network: "tailscale"`, 현재 미사용)
+
+리눅스에 Tailscale을 설치하고 `Scripts/linux-port/expose-tailnet.sh`로 `http://100.x:8767`을 포워딩, Access provider를 `embedded`로 두면 TestFlight 앱의 기본 Tailscale 로그인 경로로도 붙는다. Access embedded 상태에 `http://100.100.100.100:8767`을 report했을 때 초대 payload에 `"network":"tailscale"`이 포함되는 것은 확인했지만, 실제 Tailscale 연결은 미검증이다. 현재 방향에서는 쓰지 않는다.
+
+### 4.3 검토 후 보류: relay
+
+`Deploy/relay`(Go 서버, Docker/Cloudflare Worker 제공)와 hub 쪽 `NativeRelayHost`가 필요하다. `Deploy/relay` 서버는 이 머신 Docker에서 빌드되고 `/healthz`가 정상 응답했지만, 리눅스용 relay 호스트(WSS 루프)가 Swift에만 있어 미이식이다. VPN 경로에서는 A보다 구성요소가 많아 보류한다. 상세 비교는 [vpn-https.md](vpn-https.md) 6절.
 
 ### 4.4 LAN(`network: "lan"`)
 

@@ -14,7 +14,7 @@ Mac 앱 없이 리눅스에서 **Python 게이트웨이 + Context 서버 + Acces
 - `AudioSetAST`/MOSS CoreML 대신 BuzzASR(`10.8.1.70:12301`)을 `MacSpeechHTTPServer` 계약으로 감싼 브리지로 오디오 청크 업로드 → VAD → 전사 → `sources`/`spans` 저장까지 end-to-end 통과
 - 리눅스 Swift 6.0으로는 현재 Swift 패키지들이 그대로 빌드되지 않음(툴체인 6.2 필요, CoreML 패키지는 Apple 전용). **허브 자체에는 Swift가 필요 없다.**
 
-아직 없는 것: iPhone용 외부 노출(같은 LAN의 평문/자체 서명 HTTPS는 TestFlight 앱이 받지 않음), CoreML 수준의 다화자/화자임베딩/어쿠스틱 태깅, 웹 UI.
+아직 없는 것: 실제 공인 도메인/인증서와 실제 iPhone 연결(HTTPS 경로는 테스트 도메인과 사설 CA로 로컬 검증 완료), CoreML 수준의 다화자/화자임베딩/어쿠스틱 태깅, 웹 UI.
 
 ## 빠른 시작
 
@@ -32,13 +32,17 @@ Scripts/linux-port/start-hub.sh
 # 3) 로컬 루프백 페어링 계약 자가검증 (iPhone과 같은 HTTP 경로, 테스트 기기 자동 승인/폐기)
 Scripts/linux-port/pair_check.py
 
-# 4) 실제 iPhone TestFlight용 노출 (Tailscale이 10.8.1.69에 설치·로그인되어 있을 때)
-Scripts/linux-port/expose-tailnet.sh          # 다른 터미널에서 계속 실행
-# 새 터미널:
+# 4) iPhone용 HTTPS 인그레스 (WireGuard VPN 경로. Tailscale 미사용)
+#    실제 도메인이 오면 MOMO_DOMAIN/MOMO_TLS_CERT/KEY 또는 MOMO_CADDY_DNS로 실행한다.
+#    먼저 테스트용 자체 서명으로 로컬 검증하려면:
+MOMO_DOMAIN=momo.test MOMO_SELF_SIGNED=1 Scripts/linux-port/https-ingress.sh up
+#    (Access의 내부 probe가 사설 CA를 신뢰하도록 vpn-https.md 3.6의 CA 설치+재기동이 필요)
+
+# 5) QR 초대 → TestFlight 앱(자체 서버 모드)에서 스캔 → 6자리 코드 승인
 Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 ```
 
-`expose-tailnet.sh`와 `invite.py`의 실제 iPhone 스캔은 이 문서 작성 환경에 Tailscale이 없어 미검증이다. iPhone 앱이 받는 세 가지 연결 방식과 최소 경로는 [iphone-testflight-hub.md](iphone-testflight-hub.md)에 정리했다.
+VPN 경로의 전체 설계·도메인/인증서/ufw/검증 결과는 [vpn-https.md](vpn-https.md)에 정리했다. 실제 iPhone TestFlight 스캔은 아직 미검증이다. iPhone 앱이 받는 세 가지 연결 방식은 [iphone-testflight-hub.md](iphone-testflight-hub.md)에 정리했다.
 
 ## 문서 지도
 
@@ -46,6 +50,7 @@ Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 | --- | --- |
 | [mac-only-inventory.md](mac-only-inventory.md) | 남은 Mac 전용 코드/모델/서비스 목록과 리눅스 대체 경로 |
 | [iphone-testflight-hub.md](iphone-testflight-hub.md) | TestFlight iPhone 앱의 페어링·검증·필요 엔드포인트와 허브 최소 노출 경로 |
+| [vpn-https.md](vpn-https.md) | WireGuard VPN 경로: 공인 도메인 + HTTPS 리버스프록시(A) vs relay(B) 조사, Caddy/DNS-01/ufw/페어링 검증 |
 | [linux-runtime.md](linux-runtime.md) | 이 머신에서 실제 실행한 명령, 포트, 로그, 검증 결과, Swift 툴체인 조사 |
 | [speech-pipeline.md](speech-pipeline.md) | BuzzASR / MOSS CPU·ONNX 대안, 화자분리, `MacSpeechHTTPServer` 호환 계약 |
 | [web-ui-plan.md](web-ui-plan.md) | Mac SwiftUI 대체 웹 UI 범위와 MVP 단계, 사용할 API |
@@ -57,11 +62,13 @@ Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 | [start-hub.sh](../../Scripts/linux-port/start-hub.sh) | 게이트웨이(`P`), Access(`P+2`/`P+3`), BuzzASR 브리지(`P+4`)를 없으면 기동. 이미 정상인 포트는 건드리지 않음 |
 | [stop-hub.sh](../../Scripts/linux-port/stop-hub.sh) | `start-hub.sh`가 띄운 프로세스만 PID 파일로 종료 |
 | [invite.py](../../Scripts/linux-port/invite.py) | Access control API로 페어링 초대 생성, QR PNG(`qrencode`), 대기 중인 기기 승인 |
-| [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백으로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |
+| [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백 또는 `--base https://...` HTTPS 경로로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |
 | [speech_bridge_buzz.py](../../Scripts/linux-port/speech_bridge_buzz.py) | BuzzASR + 에너지 VAD로 `/internal/v1/*`를 제공하는 스파이크 브리지 |
-| [expose-tailnet.sh](../../Scripts/linux-port/expose-tailnet.sh) | 호스트 Tailscale IP의 `:8767`을 `127.0.0.1:8767`로 포워딩하고 Access를 embedded-tailscale 상태로 유지 |
+| [https-ingress.sh](../../Scripts/linux-port/https-ingress.sh) | Caddy를 `10.8.1.69:443`에 띄워 도메인 HTTPS를 Access `127.0.0.1:8767`로 프록시하고 Access external tunnel을 연결 |
+| [install-caddy-dns.sh](../../Scripts/linux-port/install-caddy-dns.sh) | DNS-01 provider 모듈이 포함된 Caddy를 `/usr/local/bin/caddy`에 설치 + 443 바인딩 capability 설정 |
+| [expose-tailnet.sh](../../Scripts/linux-port/expose-tailnet.sh) | (미사용 선택지) 호스트 Tailscale IP의 `:8767`을 포워딩하고 Access를 embedded-tailscale 상태로 유지 |
 
-스크립트는 실험용 최소 구현이며, 데이터 디렉터리의 기본값은 `~/workspace/momo-data`다(`MOMO_DATA_DIR`로 변경). 기본 포트는 데이터 디렉터리의 `connection.json`을 따른다. 단, 현재 코드는 tailscale 페어링 엔드포인트를 **`8767` 포트로 하드코딩**하므로 기본 포트 `8765`(Access `8767`)여야 embedded-tailscale 경로가 동작한다.
+스크립트는 실험용 최소 구현이며, 데이터 디렉터리의 기본값은 `~/workspace/momo-data`다(`MOMO_DATA_DIR`로 변경). 기본 포트는 데이터 디렉터리의 `connection.json`을 따른다. 현재 메인 경로인 VPN+HTTPS는 커스텀 포트/https URL도 허용하지만, 선택지로 남겨 둔 tailscale 경로는 `8767` 포트를 하드코딩하므로 기본 포트 `8765`가 필요하다.
 
 ## 이번 스파이크에서 남긴 데이터
 
@@ -75,7 +82,7 @@ Scripts/linux-port/invite.py --qr /tmp/momo-pair.png --wait 300
 
 ## 주요 리스크와 다음 결정
 
-1. **iPhone 노출**: 현재 소스의 TestFlight 앱은 `tailscale`(내장 Tailnet), `relay`, 또는 공인 신뢰 HTTPS(`自建服务器`)만 받는다. 같은 Wi-Fi용 `https://10.8.1.69:...` 자체 서명 인증서는 받지 않는다. 가장 빠른 길은 리눅스에 Tailscale을 설치하고 `expose-tailnet.sh`를 쓰는 것이다.
+1. **iPhone 노출 (방향 변경: Tailscale 미사용)**: 집 WireGuard VPN(`10.32.0.x` → LAN `10.8.1.0/24`)으로 `10.8.1.69`에 붙는 구성이다. TestFlight 앱의 `自建服务器` 모드용으로 공인 도메인 + 신뢰 HTTPS가 필요하며, A안(Caddy HTTPS 리버스프록시)을 구현·로컬 검증했다. 실제 도메인/인증서와 hEX DNS static, 실제 iPhone 스캔은 남아 있다. 자세한 내용은 [vpn-https.md](vpn-https.md).
 2. **화자/임베딩**: 스파이크 브리지는 모든 구간을 `S01`로 두고 `/embed`를 501로 돌려준다. 화자 분리·화자 프로필·음성인식 등록이 필요하면 [speech-pipeline.md](speech-pipeline.md)의 MOSS ONNX 또는 ReDimNet2+ ONNX가 다음 단계다.
 3. **CoreML 품질**: BuzzASR은 한국어 전용으로 알려져 있으나 이번 스파이크에서는 영어 샘플 1건으로 계약만 검증했다. 한국어·다화자·긴 오디오 품질 비교는 별도 실측이 필요하다.
 4. **프로세스 관리**: Mac 앱이 런타임 수명, 업데이트, 알림, 권한을 관리한다. 리눅스에서는 `start-hub.sh`/`nohup` 또는 이후 systemd user 서비스로 대체해야 한다.

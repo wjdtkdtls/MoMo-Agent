@@ -72,6 +72,8 @@ dsh.ready ... elapsed_ms=1545
 
 `start-hub.sh`는 이미 정상인 프로세스를 다시 띄우지 않는다. `stop-hub.sh`로 시작한 프로세스만 PID 파일로 종료하고, 종료를 최대 15초 기다린다. 실제로 stop → 포트 5개 비움 → start 재기동을 확인했다.
 
+WireGuard VPN용 HTTPS 인그레스(Caddy `10.8.1.69:443`)와 Access external tunnel은 별도로 `Scripts/linux-port/https-ingress.sh up`으로 올린다. Caddyfile과 Access provider가 `external`+enabled로 저장되어 있으면 `start-hub.sh`가 재시작 시 Caddy도 함께 다시 띄운다. 내용은 [vpn-https.md](vpn-https.md) 참고.
+
 ### 3.3 기본 API
 
 ```sh
@@ -153,12 +155,12 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 ## 5. 리눅스에서 아직 확인하지 않은 것
 
-- 실제 TestFlight iPhone으로 Tailscale embedded 페어링/전송 (Tailscale 미설치)
+- 실제 TestFlight iPhone으로 WireGuard VPN + 공인 도메인 HTTPS 페어링/전송 (테스트 도메인+사설 CA로 HTTPS 경로는 [vpn-https.md](vpn-https.md)에서 로컬 검증)
 - m4a/AAC 등 실제 Watch/iPhone 오디오 청크 디코드 (ffmpeg가 있으므로 가능할 것으로 보지만 실청크 미검증)
 - 한국어 음성 품질, 다화자 분리, 화자 임베딩/음성 지문
-- `capabilities`의 `momo_connection.direct_endpoints`가 embedded Tailscale 상태에서 기대대로 채워지는지 (외부 노출 후 확인 필요)
+- iPhone 앱이 `capabilities`의 `momo_connection.direct_endpoints`를 받아 실제 경로 전환에 쓰는지 (external HTTPS에서 `base_url`/`data_url`이 채워지는 것 자체는 확인)
 - APNs 푸시, 커넥터(메일/Feishu), life illustrations, 예약 작업의 실제 실행
-- liveness/재시작 후 자동 복구(Tailscale lease, 재페어링 없이 reconnect)
+- liveness/재시작 후 자동 복구(재페어링 없이 reconnect)
 - systemd 서비스화 및 부팅 자동 시작
 
 ## 6. 테스트 후 데이터 상태

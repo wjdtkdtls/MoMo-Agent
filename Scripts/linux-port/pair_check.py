@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
-"""End-to-end loopback pairing check against a running Linux hub.
+"""End-to-end pairing check against a running Linux hub.
 
 Exercises the same HTTP contract the iPhone app uses for pairing and connection
 validation (pair/requests -> local approval -> connection -> capabilities ->
 context/v1/status -> conversation snapshot), then revokes the test device.
+Default is the loopback Access endpoint; pass --base https://hub.example.com
+(optionally --cafile for a private CA) to test the HTTPS reverse proxy path.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import secrets
+import ssl
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 
 class Hub:
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, *, public: str | None = None, cafile: Path | None = None) -> None:
         connection = json.loads((data_dir / "connection.json").read_text(encoding="utf-8"))
         self.key = (data_dir / "api-key").read_text(encoding="utf-8").strip()
         self.port = int(connection["port"])
         self.workspace = connection["workspace_id"]
         self.instance = connection["instance_id"]
         self.control = f"http://127.0.0.1:{self.port + 3}"
-        self.public = f"http://127.0.0.1:{self.port + 2}"
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.public = public or f"http://127.0.0.1:{self.port + 2}"
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if cafile is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(cafile))))
+        self.opener = urllib.request.build_opener(*handlers)
 
     def call(self, base: str, path: str, body: dict | None = None, *, method: str | None = None, token: str | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
@@ -41,15 +46,19 @@ class Hub:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "workspace/momo-data")
+    parser.add_argument("--base", help="Use the configured external HTTPS endpoint (e.g. https://momo.example.com) instead of loopback")
+    parser.add_argument("--cafile", type=Path, help="CA bundle for a private/test HTTPS certificate")
     parser.add_argument("--keep", action="store_true", help="Leave the test device approved")
     args = parser.parse_args()
-    hub = Hub(args.data_dir)
+    hub = Hub(args.data_dir, public=args.base, cafile=args.cafile)
     steps: list[str] = []
 
-    invite = hub.call(hub.control, "/pair/invite", {"loopback": True})["invitation"]
+    invite = hub.call(hub.control, "/pair/invite", {} if args.base else {"loopback": True})["invitation"]
     payload = json.loads(invite["payload"])
     assert payload["version"] == 1 and payload["application"] == "MoMoAgent"
     assert payload["instance_id"] == hub.instance and payload["endpoint"] == hub.public
+    if args.base:
+        assert "network" not in payload and "relay_code" not in payload
     steps.append("invite payload")
 
     credential = secrets.token_hex(32)
@@ -63,6 +72,8 @@ def main() -> int:
     connection = approved["connection"]
     assert connection["instance_id"] == hub.instance and connection["workspace_id"] == hub.workspace
     assert connection["base_url"] == hub.public and connection["data_url"] == hub.public + "/context"
+    if args.base:
+        assert "network" not in connection
     steps.append("pairing approved")
 
     capabilities = hub.call(hub.public, "/v1/capabilities", token=credential)
