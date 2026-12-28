@@ -1262,6 +1262,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     private var keyboardOverlapFromBottom: CGFloat = 0
     private var lastReportedBottomInset: CGFloat = 0
     private var bottomInsetTask: Task<Void, Never>?
+    private var focusRevealTask: Task<Void, Never>?
     private var isViewVisible = false
     private let composerVerticalMargin: CGFloat = 8
     private static var defaultComposerHorizontalMargin: CGFloat {
@@ -1301,6 +1302,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
 
     deinit {
         bottomInsetTask?.cancel()
+        focusRevealTask?.cancel()
         let center = NotificationCenter.default
         for observer in keyboardObservers {
             center.removeObserver(observer)
@@ -1557,6 +1559,8 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         composerController?.blur(reason: "viewWillDisappear")
         composerController?.resetEditingState()
         composerBar.cancelTransientInputs()
+        focusRevealTask?.cancel()
+        focusRevealTask = nil
         keyboardOverlapFromBottom = 0
         applyKeyboardBottomOffset(animated: false)
     }
@@ -1626,15 +1630,86 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
                 self?.handleKeyboardFrame(endFrame: nil, duration: 0, curveRaw: 7, isHiding: true)
             }
         }
-        keyboardObservers = [willShow, willChange, willHide, didHide]
+        let textFieldBegin = center.addObserver(forName: UITextField.textDidBeginEditingNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                self?.handleInlineFieldFocus(note.object as? UIView)
+            }
+        }
+        let textViewBegin = center.addObserver(forName: UITextView.textDidBeginEditingNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                self?.handleInlineFieldFocus(note.object as? UIView)
+            }
+        }
+        keyboardObservers = [willShow, willChange, willHide, didHide, textFieldBegin, textViewBegin]
     }
 
     private func isComposerOwningKeyboard() -> Bool {
         composerController?.textView?.isFirstResponder == true || composerController?.isFocused == true
     }
 
+    private func firstResponder(in root: UIView) -> UIView? {
+        if root.isFirstResponder { return root }
+        for subview in root.subviews {
+            if let responder = firstResponder(in: subview) { return responder }
+        }
+        return nil
+    }
+
+    private func inlineKeyboardResponder() -> UIView? {
+        guard let responder = firstResponder(in: view) else { return nil }
+        if let composerTextView = composerController?.textView, responder === composerTextView { return nil }
+        return responder
+    }
+
+    private func hasKeyboardFocusResponder() -> Bool {
+        isComposerOwningKeyboard() || inlineKeyboardResponder() != nil
+    }
+
+    private func handleInlineFieldFocus(_ field: UIView?) {
+        guard isViewVisible, view.window != nil, let field,
+              let scrollView = bridge?.transcriptScrollView,
+              field.isDescendant(of: scrollView) else { return }
+        scheduleFocusedInlineFieldReveal(animated: true)
+    }
+
+    private func scheduleFocusedInlineFieldReveal(animated: Bool) {
+        focusRevealTask?.cancel()
+        guard let responder = inlineKeyboardResponder(),
+              let scrollView = bridge?.transcriptScrollView,
+              responder.isDescendant(of: scrollView) else { return }
+        focusRevealTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.scrollFocusedInlineFieldIntoView(animated: animated)
+        }
+    }
+
+    private func scrollFocusedInlineFieldIntoView(animated: Bool) {
+        guard let scrollView = bridge?.transcriptScrollView,
+              let responder = inlineKeyboardResponder(),
+              responder.isDescendant(of: scrollView),
+              scrollView.bounds.height > 0 else { return }
+        scrollView.layoutIfNeeded()
+        let rect = responder.convert(responder.bounds, to: scrollView).insetBy(dx: 0, dy: -12)
+        let top = scrollView.contentOffset.y + scrollView.adjustedContentInset.top + 8
+        let bottom = scrollView.contentOffset.y + scrollView.bounds.height - scrollView.adjustedContentInset.bottom - 8
+        var targetY = scrollView.contentOffset.y
+        if rect.maxY > bottom {
+            targetY += rect.maxY - bottom
+        } else if rect.minY < top {
+            targetY -= top - rect.minY
+        }
+        let minimumY = -scrollView.adjustedContentInset.top
+        let maximumY = max(minimumY, scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height)
+        targetY = min(max(targetY, minimumY), maximumY)
+        guard abs(targetY - scrollView.contentOffset.y) > 0.5 else { return }
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: animated)
+    }
+
     private func handleKeyboardFrame(endFrame: CGRect?, duration: Double, curveRaw: UInt, isHiding: Bool) {
         if isHiding {
+            focusRevealTask?.cancel()
+            focusRevealTask = nil
             keyboardOverlapFromBottom = 0
             applyKeyboardBottomOffset(animated: duration > 0, duration: duration, curveRaw: curveRaw)
             return
@@ -1643,7 +1718,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         guard isViewVisible,
               view.window != nil,
               view.bounds.height > 0,
-              isComposerOwningKeyboard() else {
+              hasKeyboardFocusResponder() else {
             if keyboardOverlapFromBottom != 0 {
                 keyboardOverlapFromBottom = 0
                 applyKeyboardBottomOffset(animated: false)
@@ -1667,6 +1742,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         let isDockedAtBottom = !intersection.isNull && !intersection.isEmpty && intersection.maxY >= view.bounds.maxY - 2
         keyboardOverlapFromBottom = isDockedAtBottom ? max(0, view.bounds.maxY - intersection.minY) : 0
         applyKeyboardBottomOffset(animated: duration > 0, duration: duration, curveRaw: curveRaw)
+        scheduleFocusedInlineFieldReveal(animated: duration > 0)
     }
 
     private func applyKeyboardBottomOffset(animated: Bool, duration: Double = 0, curveRaw: UInt = 7) {
