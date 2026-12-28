@@ -7,13 +7,13 @@ _NON_SPEAKER_BRACKET_RE = re.compile(
 )
 _OWNER_SPEAKER_LABELS = frozenset({"我", "me", "本人", "owner", "user"})
 _ANONYMOUS_SPEAKER_RE = re.compile(
-    r"^(?:说话人|发言人|speaker|spk)\s*[-#]?\s*(?:\d+|[a-z])$|^身份待确认$",
+    r"^(?:화자|说话人|发言人|speaker|spk)\s*[-#]?\s*(?:\d+|[a-z])$|^身份待确认$",
     re.IGNORECASE,
 )
 
 
 def is_anonymous_speaker_label(label: str | None) -> bool:
-    """Return True when label is an unverified diarization cluster placeholder (e.g. '说话人 1')."""
+    """Return True when label is an unverified diarization cluster placeholder (e.g. '화자 1' or legacy '说话人 1')."""
     if not label:
         return False
     return bool(_ANONYMOUS_SPEAKER_RE.match(label.strip()))
@@ -39,7 +39,7 @@ def classify_transcript_span(span: dict) -> tuple[str | None, bool | None, str]:
     if raw_is_owner is True:
         is_owner: bool | None = True
     elif is_anonymous_speaker_label(speaker_label):
-        # Unmatched acoustic clusters ('说话人 1', 'Speaker 2') have unverified voiceprint identity
+        # Unmatched acoustic clusters ('화자 1', legacy '说话人 1', 'Speaker 2') have unverified voiceprint identity
         # (including legacy phone sync payloads where personID == nil serialized is_owner=False).
         is_owner = None
     elif isinstance(raw_is_owner, bool):

@@ -38,7 +38,7 @@ def parts(row, store=None):
             chunk = text[offset:offset + MAX_PART_BYTES].encode()[:MAX_PART_BYTES].decode("utf-8", errors="ignore")
             key = f'{span["id"]}:{offset}'
             hash_chunk = chunk
-            # Strip volatile anonymous diarization prefixes (`[说话人 388]` -> `[说话人 390]`) from
+            # Strip volatile anonymous diarization prefixes (`[화자 388]` -> `[화자 390]`, legacy `[说话人 N]`) from
             # the content hash so cluster renumbering does not falsely re-queue already-reviewed
             # spans, while real speaker confirmations (`speaker_role != "unattributed"`) still do.
             if speaker_role == "unattributed" and offset == 0 and speaker and hash_chunk.startswith(f"[{speaker}]"):

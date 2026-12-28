@@ -276,7 +276,7 @@ def _iter_vault_markdown_files(mem_dir: Path) -> list[Path]:
     return out
 
 
-_GENERIC_SPEAKER_RE = _re.compile(r"^(?:说话人|speaker|用户)\s*\d+$", _re.IGNORECASE)
+_GENERIC_SPEAKER_RE = _re.compile(r"^(?:화자|说话人|speaker|用户)\s*\d+$", _re.IGNORECASE)
 _ANON_FEISHU_USER_RE = _re.compile(r"^用户\d+$")
 _CJK_RE = _re.compile(r"^[\u4e00-\u9fff]+$")
 _VOICE_COOCCURRENCE_WINDOW_SEC = 600.0

@@ -51,7 +51,7 @@ _DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _JOURNAL_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})\.md$")
 _BRIEF_DATE_RE = re.compile(r"^projects/meeting-briefs/(20\d{2}-\d{2}-\d{2})-")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_GENERIC_SPEAKER_RE = re.compile(r"^(?:说话人|speaker|用户)\s*\d+$", re.IGNORECASE)
+_GENERIC_SPEAKER_RE = re.compile(r"^(?:화자|说话人|speaker|用户)\s*\d+$", re.IGNORECASE)
 _ANON_FEISHU_ID_RE = re.compile(r"用户\d+")
 
 _TONES = ("sky", "lavender", "mint", "peach", "butter", "rose")
@@ -476,7 +476,7 @@ def _extract_explicit_link_rels(text: str, valid_paths: set[str]) -> dict[str, s
         # Accept concise 2-6 CJK/mixed semantic relation labels; reject dates, URLs, or raw aliases.
         if not tag or len(tag) < 2 or len(tag) > 6:
             continue
-        if re.search(r"20\d{2}|^\d{1,2}[/-]\d{1,2}$|https?://|录音|说话人|用户\d+|^[A-Za-z0-9_.-]+$", tag):
+        if re.search(r"20\d{2}|^\d{1,2}[/-]\d{1,2}$|https?://|录音|화자|说话人|用户\d+|^[A-Za-z0-9_.-]+$", tag):
             continue
         if target not in rels:
             rels[target] = tag

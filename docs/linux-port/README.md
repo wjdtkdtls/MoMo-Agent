@@ -60,6 +60,7 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 | [vpn-https.md](vpn-https.md) | WireGuard VPN 경로: 기존 자체 서명 인증서 재사용 IP SAN HTTPS(A) vs relay(B), Caddy/ufw/페어링 검증 |
 | [linux-runtime.md](linux-runtime.md) | 이 머신에서 실제 실행한 명령, 포트, 로그, 검증 결과, Swift 툴체인 조사 |
 | [systemd-user.md](systemd-user.md) | systemd --user 유닛(`momo-hub.service`) 상시화, linger, stop/start·장애 재기동 검증 |
+| [korean-speaker-labels.md](korean-speaker-labels.md) | 익명 화자 라벨 `说话人 N` → `화자 N` 코드/DB/프롬프트 마이그레이션과 검증 |
 | [speech-pipeline.md](speech-pipeline.md) | BuzzASR / MOSS CPU·ONNX 대안, 화자분리, `MacSpeechHTTPServer` 호환 계약 |
 | [web-ui-plan.md](web-ui-plan.md) | Mac SwiftUI 대체 웹 UI 범위와 MVP 단계, 사용할 API |
 
@@ -70,6 +71,7 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 | [start-hub.sh](../../Scripts/linux-port/start-hub.sh) | 게이트웨이(`P`), Access(`P+2`/`P+3`), BuzzASR 브리지(`P+4`), Caddy(443)를 없으면 기동. `MOMO_HUB_SUPERVISE=1`이면 foreground 감시(systemd용) |
 | [stop-hub.sh](../../Scripts/linux-port/stop-hub.sh) | `start-hub.sh`가 띄운 프로세스만 PID 파일로 종료(Caddy 포함). systemd ExecStop에서도 사용 |
 | [install-systemd-user.sh](../../Scripts/linux-port/install-systemd-user.sh) | `momo-hub.service`를 `~/.config/systemd/user`에 설치, enable, linger, `--now`로 전환 |
+| [migrate_speaker_labels.py](../../Scripts/linux-port/migrate_speaker_labels.py) | 기존 `context.sqlite`/메모리 볼트 `.md`의 `说话人 N` 라벨을 `화자 N`으로 백업 후 마이그레이션 |
 | [momo-hub.service](../../Scripts/linux-port/momo-hub.service) | systemd --user 유닛 템플릿 (`ExecStart=start-hub.sh`, `ExecStop=stop-hub.sh`, `Restart=always`) |
 | [invite.py](../../Scripts/linux-port/invite.py) | Access control API로 페어링 초대 생성, QR PNG(`qrencode`), 대기 중인 기기 승인 |
 | [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백 또는 `--base https://...` HTTPS 경로로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |

@@ -265,9 +265,9 @@ def _cmd_recording(data: Path, args: argparse.Namespace) -> dict:
         result["speaker_ownership_note"] = (
             "Spans with speaker_role='owner' ([我]) matched the user's voiceprint; "
             "speaker_role='other' matched a known non-owner speaker; "
-            "speaker_role='unattributed' (e.g. [说话人 N] or untagged spans) has unverified voiceprint identity "
+            "speaker_role='unattributed' (e.g. [화자 N] or untagged spans) has unverified voiceprint identity "
             "(in far-field, Watch, or multi-person meetings this may be a colleague or the user) — "
-            "infer speaker and action ownership from conversational context rather than assuming [说话人 N] cannot be the user."
+            "infer speaker and action ownership from conversational context rather than assuming [화자 N] cannot be the user."
         )
         result["current_local_time"] = _local_dt(time.time())
         return result

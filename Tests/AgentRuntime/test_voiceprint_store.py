@@ -2059,7 +2059,7 @@ class VoiceprintStoreEnhancementTests(unittest.TestCase):
         fresh_del = self.store.db.execute("SELECT revision, payload FROM sources WHERE id=?", (src_del,)).fetchone()
         self.assertEqual(sync_del["source_revision"], fresh_del["revision"])
         p_del = json.loads(fresh_del["payload"])
-        self.assertEqual(p_del["spans"][0]["speaker"], "说话人")
+        self.assertEqual(p_del["spans"][0]["speaker"], "화자")
         self.assertIsNone(p_del["spans"][0].get("voice_profile_id"))
 
         # 5. `auto_claim_recurring_voices` Pass 1 ranks candidate tracks by `_match_rank_score`

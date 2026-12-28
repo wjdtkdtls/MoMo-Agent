@@ -209,7 +209,7 @@ function momoMemoryTools(call: BridgeCall, opts: { readOnly: boolean; includeDai
     },
     {
       name: 'relabel_recording_speakers',
-      description: 'Propose anonymous ([说话人 N]) or misattributed speaker labels for explicit user confirmation in chat. Pending proposals do not change recordings or iPhone voiceprints.',
+      description: 'Propose anonymous ([화자 N]) or misattributed speaker labels for explicit user confirmation in chat. Pending proposals do not change recordings or iPhone voiceprints.',
       schema: z.object({
         source_id: z.string().min(1).max(200),
         target_speaker: z.string().trim().min(1).max(64),

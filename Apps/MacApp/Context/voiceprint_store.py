@@ -101,9 +101,9 @@ def _norm_person_key(name: str | None) -> str:
 
 def _is_anonymous_or_generic_name(name: str | None) -> bool:
     clean = str(name or "").strip()
-    if not clean or clean in ("我", "本人", "说话人", "发言人", "身份待确认", "未知", "陌生人"):
+    if not clean or clean in ("我", "本人", "화자", "说话人", "发言人", "身份待确认", "未知", "陌生人"):
         return True
-    return bool(re.fullmatch(r"(?:说话人|发言人|speaker|spk)\s*[-#]?\s*(?:\d+|[a-z])", clean, re.IGNORECASE))
+    return bool(re.fullmatch(r"(?:화자|说话人|发言人|speaker|spk)\s*[-#]?\s*(?:\d+|[a-z])", clean, re.IGNORECASE))
 
 
 def _cluster_half_key(tag: str | None) -> str:
@@ -980,7 +980,7 @@ class VoiceprintStore:
                         """INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
                            VALUES(?,?,?,?,?,?) ON CONFLICT(source_id, span_id) DO UPDATE SET
                            speaker=excluded.speaker, is_owner=0, reason=excluded.reason, updated_at=excluded.updated_at""",
-                        (cr["source_id"], str(sid).lower(), "说话人", 0, "Voice profile deleted", now),
+                        (cr["source_id"], str(sid).lower(), "화자", 0, "Voice profile deleted", now),
                     )
             self.db.execute(
                 """
@@ -1326,7 +1326,7 @@ class VoiceprintStore:
              unmatched clusters across windows) to rescue borderline/far-field incoming tags
              directly before `sync_source` — and collect any prior-window retroactive rescues in
              `retroactive_out` so callers promote earlier spans in the same commit transaction.
-          3. Centroid-backed anonymous track continuity (`说话人 N`) for remaining unmatched tags.
+          3. Centroid-backed anonymous track continuity (`화자 N`, legacy `说话人 N`) for remaining unmatched tags.
         """
         protos = self._load_profile_prototypes()
         cone: VoiceprintCone | None = protos[0].get("cone") if protos else None
@@ -1355,7 +1355,7 @@ class VoiceprintStore:
 
         for row in existing_clusters:
             nm = str(row["matched_name"] or "")
-            m = re.fullmatch(r"说话人\s*(\d+)", nm)
+            m = re.fullmatch(r"(?:화자|说话人)\s*(\d+)", nm)
             if m:
                 used_anon_nums.add(int(m.group(1)))
             win = str(row["window_id"] or "")
@@ -1544,7 +1544,7 @@ class VoiceprintStore:
                 and it.cluster_key not in rescued_prior_keys
             ],
             key=lambda it: (
-                0 if re.fullmatch(r"说话人\s*\d+", it.matched_name or "") else 1,
+                0 if re.fullmatch(r"(?:화자|说话人)\s*\d+", it.matched_name or "") else 1,
                 -it.weight,
                 it.cluster_key,
             ),
@@ -1557,7 +1557,7 @@ class VoiceprintStore:
         anon_track_labels: list[tuple[SessionTrack, str]] = []
         for tr in anon_tracks:
             lbl = next(
-                (m.matched_name for m in tr.members if m.matched_name and re.fullmatch(r"说话人\s*\d+", m.matched_name)),
+                (m.matched_name for m in tr.members if m.matched_name and re.fullmatch(r"(?:화자|说话人)\s*\d+", m.matched_name)),
                 None,
             ) or next((m.matched_name for m in tr.members if m.matched_name), None)
             if lbl:
@@ -1600,7 +1600,7 @@ class VoiceprintStore:
                 while next_num in used_anon_nums:
                     next_num += 1
                 used_anon_nums.add(next_num)
-                matched_label = f"说话人 {next_num}"
+                matched_label = f"화자 {next_num}"
                 claimed_anon.add(matched_label)
 
             if q_vec is not None and q_cvec is not None:
@@ -1680,10 +1680,10 @@ class VoiceprintStore:
                 if live_prof is None:
                     # Concurrent profile deletion between resolve and commit: strip match & spans.
                     pid = None
-                    label = "说话人"
+                    label = "화자"
                     score = None
                     margin_val = None
-                    drift_override = ("说话人", False, "Voice profile deleted")
+                    drift_override = ("화자", False, "Voice profile deleted")
                 else:
                     live_name, live_is_owner = live_prof
                     label = live_name
@@ -2150,7 +2150,7 @@ class VoiceprintStore:
                 self.db.execute(
                     """
                     UPDATE session_speaker_clusters
-                    SET matched_profile_id=NULL, matched_name='说话人', match_score=NULL, match_margin=NULL,
+                    SET matched_profile_id=NULL, matched_name='화자', match_score=NULL, match_margin=NULL,
                         locked_by_user=0, updated_at=?
                     WHERE source_id=? AND cluster_key=?
                     """,
@@ -3991,7 +3991,7 @@ class VoiceprintStore:
 
         def _add(val: str) -> None:
             s = str(val or "").strip()
-            if not s or len(s) > 40 or s in ("我", "说话人"):
+            if not s or len(s) > 40 or s in ("我", "화자", "说话人"):
                 return
             key = s.casefold()
             if key not in seen:

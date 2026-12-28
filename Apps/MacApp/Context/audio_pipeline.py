@@ -2186,7 +2186,7 @@ class AudioPipeline:
                     continue
                 tag = str(seg.get("speaker_tag") or "S01")
                 spk_info = resolved_speakers.get(tag) or {
-                    "label": "说话人 1",
+                    "label": "화자 1",
                     "is_owner": False,
                     "cluster_key": f"{window_id}:{tag}",
                     "profile_id": None,

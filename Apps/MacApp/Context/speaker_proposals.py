@@ -79,7 +79,7 @@ def propose(store, source_id, target_speaker, *, is_owner=False, from_speaker=No
     with store.write():
         row, spans, stamp = _snapshot(store, source_id)
         if scope == "cluster":
-            if not re.fullmatch(r"(?:说话人\s*|speaker\s*)[0-9]+", label, re.I):
+            if not re.fullmatch(r"(?:화자\s*|说话人\s*|speaker\s*)[0-9]+", label, re.I):
                 raise ValueError("Only an anonymous cluster can use cluster scope; otherwise give exact span_ids")
             selected = [s for s in spans if classify_transcript_span(s)[0] == label]
         else:
