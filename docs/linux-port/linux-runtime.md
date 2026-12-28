@@ -14,7 +14,7 @@
 | dsh | `@deepseek-ai/dsh` 0.2.2-rc.5 (runtime에 준비됨) |
 | 모델 엔드포인트 | `http://10.8.1.70:8011/v1`, `deepseek-v4.1-flash`, Bearer 키는 `profile/.env` |
 | STT | BuzzASR `http://10.8.1.70:12301/v1/transcribe` (한국어) |
-| 화자 임베딩 | `sherpa-onnx 2.0.4` + 3D-Speaker CAM++ ONNX(192-d), `runtime/linux-port/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` |
+| 화자 임베딩 | **cmp170hx(10.8.1.70):12302** `momo-embed.service` (sherpa-onnx 2.0.4 + CAM++ ONNX 192-d). `.69` 로컬 모델은 fallback |
 | ffmpeg | `/usr/bin/ffmpeg` (오디오 디코드) |
 | qrencode | `/usr/bin/qrencode` (초대 QR PNG) |
 | socat | `/usr/bin/socat` (`expose-tailnet.sh`) |
@@ -130,7 +130,10 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 - `POST /internal/v1/dictate` → `text="front left"`
 - `POST /internal/v1/embed` (실제 음성 `fangjun-sr-1.wav`, 2.3s) → 192차원, L2 norm `1.0`, `clean_seconds=1.89`, `bucket_frames=200`
 - `POST /internal/v1/embed` (다른 화자 `leijun-sr-1.wav`) → 192차원, norm `1.0`, 두 화자 간 코사인 ~0.19, 같은 화자 다른 구간 ~0.9965
-- 허브 `POST /v1/voiceprints/profiles/{id}/samples` → HTTP 200, `sample_count=1` (테스트 프로파일은 삭제)
+- 허브 `POST /v1/voiceprints/profiles/{id}/samples` → HTTP 200, `sample_count=1`, `quality.latency_ms≈20ms` (테스트 프로파일은 삭제)
+- 원격 오프로드: `.69` 브리지 `/internal/v1/embed` 3회 HTTP 전체 60~66ms, 추론 `latency_ms` 19.7~24.6ms, 로그 `source=remote remote_ms=18.1~22.8`
+- `.70` 원격 `/embed` 직접: 2.3s 샘플 20~29ms, 4.2s 샘플 33~43ms (로컬 이전 추론 대비 약 2~10배 빠름; 첫 로컬 호출은 모델 로드로 ~260ms였다)
+- `.70` `momo-embed.service`: active, `0.0.0.0:12302` 리스닝, ufw inactive, 토큰 없이 401
 
 허브 경유(오디오 업로드 → 비동기 처리):
 
@@ -159,7 +162,7 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 ## 5. 리눅스에서 아직 확인하지 않은 것
 
-- 실제 TestFlight iPhone으로 WireGuard VPN + 기존 인증서 재사용 IP SAN HTTPS(`https://10.8.1.69`) 페어링/전송 (HTTPS 경로는 [vpn-https.md](vpn-https.md)에서 로컬 검증)
+- 실제 TestFlight iPhone 페어링·승인·tunnel 연결은 성공(사용자 확인). 화자 등록은 `/embed` 구현 후 서버측 enroll 200 확인, 실기기 재시도 대기
 - m4a/AAC 등 실제 Watch/iPhone 오디오 청크 디코드 (ffmpeg가 있으므로 가능할 것으로 보지만 실청크 미검증)
 - 한국어 음성 품질, 다화자 분리, 전사 `speaker_embeddings`와 CAM++ 등록 프로필의 자동 매칭
 - iPhone 앱이 `capabilities`의 `momo_connection.direct_endpoints`를 받아 실제 경로 전환에 쓰는지 (external HTTPS에서 `base_url`/`data_url`이 채워지는 것 자체는 확인)

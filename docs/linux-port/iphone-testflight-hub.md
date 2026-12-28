@@ -182,7 +182,7 @@ Scripts/linux-port/https-ingress.sh up
 - 초대 payload `endpoint=https://10.8.1.69`, `network` 없음
 - HTTPS로 `pair/requests` → 승인 → approved connection, `pair_check.py --base https://10.8.1.69` PASS
 - HTTPS snapshot 200, SSE `text/event-stream` 200, `/context/v1/status` 200
-- **실제 iPhone 페어링, 실제 WireGuard 클라이언트(10.32.0.x) 접근은 아직 미검증.**
+- **실제 iPhone 페어링·승인·tunnel connected는 실기기에서 성공(사용자 확인).** 화자 등록은 `/embed` 구현 후 서버측 enroll 200을 확인했고 실기기 재시도가 남아 있다.
 
 ### 4.2 선택지: Tailscale embedded (`network: "tailscale"`, 현재 미사용)
 

@@ -2,7 +2,7 @@
 
 Mac은 `MoMoMacSpeech`가 CoreML/ANE로 네 가지 모델을 돌린다. 리눅스 허브는 이 모델들을 그대로 쓸 수 없으므로, **같은 loopback HTTP 계약을 유지하는 별도 프로세스**로 대체한다. Python 런타임(`Apps/MacApp/Context/audio_pipeline.py`, `context_server.py`)은 수정할 필요가 없다.
 
-이번 스파이크는 BuzzASR + 에너지 VAD 브리지(`Scripts/linux-port/speech_bridge_buzz.py`)로 계약과 end-to-end 경로를 검증했다. 화자 임베딩(`/internal/v1/embed`)은 sherpa-onnx 3D-Speaker CAM++ ONNX(192차원, L2 정규화)로 구현했다. 이 문서는 그 계약과 다음 단계 선택지를 정리한다.
+이번 스파이크는 BuzzASR + 에너지 VAD 브리지(`Scripts/linux-port/speech_bridge_buzz.py`)로 계약과 end-to-end 경로를 검증했다. 화자 임베딩(`/internal/v1/embed`)은 sherpa-onnx 3D-Speaker CAM++ ONNX(192차원, L2 정규화)로 구현하고, 추론은 cmp170hx(10.8.1.70) CPU의 `momo-embed.service`(:12302)로 오프로드한다. 이 문서는 그 계약과 다음 단계 선택지를 정리한다.
 
 ## 1. 현재 Mac 음성 구성
 
@@ -103,50 +103,72 @@ ONNX/MOSS 브리지에서 처리할 일:
 - 60초 창이 300초 타임아웃 안에 끝나는지 벤치마크. 느리면 `window_max_seconds`를 낮추거나 live/backfill 우선순위 큐를 구현(현재 Swift 서버에는 dictate > live > backfill preemption이 있음. Python 브리지는 별도 큐가 필요)
 - 긴 창은 `allow_bisect_retry`처럼 실패 시 분할 재시도( Context 서버가 다중 청크 실패 시 단일 청크로 isolate retry를 이미 함)
 
-## 5. 화자 임베딩(ReDimNet2+ → sherpa-onnx CAM++)
+## 5. 화자 임베딩(ReDimNet2+ → sherpa-onnx CAM++, cmp170hx CPU 오프로드)
 
-Mac은 ReDimNet2+ LMFT B6 192차원 임베딩을 쓴다. 리눅스 브리지는 **sherpa-onnx 3D-Speaker CAM++ ONNX**
-(`3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`, 192차원)를 CPU에서 실행하고 결과를 L2 정규화한다.
-`/internal/v1/embed`의 응답 스키마는 Mac의 `SpeakerEmbeddingResult`와 동일한 snake_case 필드다.
+Mac은 ReDimNet2+ LMFT B6 192차원 임베딩을 쓴다. 리눅스 허브(.69, QEMU VM 8 vCPU, AVX 없음)에서는 무거운 추론을
+**cmp170hx(10.8.1.70, Threadripper PRO 5965WX 24C/48T) CPU의 HTTP 서비스로 오프로드**한다.
 
-```json
-{
-  "embedding": [192 floats, L2-normalized],
-  "clean_seconds": 1.89,
-  "snr_db": 30.1,
-  "rms_db": -18.6,
-  "bucket_frames": 200,
-  "latency_ms": 36.28
-}
+```text
+iPhone / Context / Access
+        │ POST /context/v1/voiceprints/profiles/{id}/samples
+        ▼
+.69 speech_bridge_buzz.py :8769
+  ffmpeg 16k mono decode → start/end slice → energy VAD → min_seconds check
+        │ POST http://10.8.1.70:12302/embed   (raw PCM s16le 16k mono, Bearer hub api-key)
+        ▼
+cmp170hx momo-embed.service (systemd)
+  sherpa-onnx 3D-Speaker CAM++ ONNX (192-d) → L2 normalize
+        │ {"embedding":[192], "dim":192, "duration_sec":..., "latency_ms":...}
+        ▼
+.69 bridge → Mac SpeakerEmbeddingResult와 같은 snake_case 응답
 ```
 
-- 요청은 `{audio_path, start_sec?, end_sec?, apply_vad?, min_seconds?}`.
-- `start_sec`/`end_sec`가 있고 `end_sec > start_sec`이면 먼저 그 구간을 자른다(Mac과 동일).
-- 오디오는 ffmpeg로 16kHz mono로 디코드하고 최대 60초로 자른다.
-- `apply_vad=true`(기본)이면 에너지 VAD로 무음 구간을 제거해 `min_seconds`(기본 1.6초) 이상이면 그 clean 구간을 사용하고, 부족하면 전체 구간으로 fail-open degrade한다. VAD 처리 중 예외가 나도 전체 구간으로 계속 진행한다(501/에러로 죽지 않음).
-- clean 구간이 9초를 넘으면 Mac처럼 6초 창 3개(앞/중간/뒤)의 임베딩을 평균해 다시 L2 정규화한다.
-- `min_seconds`보다 짧으면 422 `invalid_request`("Audio too short...")를 반환한다. 모델/`sherpa_onnx`가 없으면 501이 아니라 503 `speaker_unavailable`을 반환한다.
-- 모델 경로 기본값: `<data-dir>/runtime/linux-port/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`
-  - 런타임 인자 `--speaker-model`, 환경변수 `MOMO_SPEAKER_MODEL`로 변경 가능
-  - `--speaker-threads`/`MOMO_SPEAKER_THREADS`로 CPU 스레드 수 조정(기본 2)
-- 설치/모델 다운로드는 `Scripts/linux-port/setup-speaker-embedding.sh`:
-  - runtime venv에 `sherpa-onnx==2.0.4` 설치
-  - 모델을 `~/workspace/momo-data/runtime/linux-port/models/`에 내려받아 SHA-256 검증
+### 5.1 원격 서비스 (cmp170hx)
 
-실측(1.89초/3.3초 실제 음성 WAV, CPU):
+- 파일: `~/momo-embed/embed_server.py` (= 저장소 `Scripts/linux-port/remote_embed_server.py`)
+- systemd: `momo-embed.service` (`Scripts/linux-port/momo-embed.service`, `/etc/systemd/system/momo-embed.service`)
+  - `User=wjdtkdtls`, `WorkingDirectory=/home/wjdtkdtls/momo-embed`
+  - `EnvironmentFile=/home/wjdtkdtls/momo-embed/embed.env` (`MOMO_EMBED_TOKEN=<hub api-key>`)
+  - `--host 0.0.0.0 --port 12302 --threads 4`
+  - `Restart=always`
+- venv/model: `~/momo-embed/venv` (`sherpa-onnx==2.0.4`), `~/momo-embed/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` (sha256 검증)
+- API:
+  - `GET /health` → `{"ok":true,"dim":192,"model":...,"threads":4}`
+  - `POST /embed`: body = raw PCM s16le 16kHz mono; `Authorization: Bearer <MOMO_EMBED_TOKEN>`; 응답 `{"embedding":[...192...],"dim":192,"duration_sec":...,"latency_ms":...}`
+- ufw는 cmp170hx에서 `inactive` 확인했다. `0.0.0.0:12302` 리스닝.
+- 배포: `Scripts/linux-port/deploy-remote-embed.sh` (로컬 `.69`에서 SSH로 서비스/유닛 설치, venv/model 준비, systemd enable/restart, health 확인)
+
+### 5.2 .69 브리지 연동
+
+`speech_bridge_buzz.py`:
+
+- 기본 `--embed-url` = `http://10.8.1.70:12302/embed` (`MOMO_EMBED_URL`로 변경, 빈 문자열이면 로컬 전용)
+- 기본 토큰은 런타임 `api-key` (원격 `embed.env`와 같은 값), `--embed-token`/`MOMO_EMBED_TOKEN`으로 변경 가능
+- `--embed-timeout` 기본 30초
+- ffmpeg 디코드, `start_sec/end_sec` 슬라이스, 에너지 VAD, `min_seconds` 검사, 9초 초과 6초 창 3개 평균은 `.69`에서 처리하고, **임베딩 모델 추론만** 원격 `/embed`에 raw PCM으로 보낸다.
+- 원격 호출 실패 시 로컬 모델(`<data-dir>/runtime/linux-port/models/...`)이 있으면 로컬로 degrade하고 로그에 `source=local`을 남긴다.
+- `/internal/v1/embed` 응답은 Mac `SpeakerEmbeddingResult`와 동일:
+  `{embedding:[192 floats L2], clean_seconds, snr_db, rms_db, bucket_frames, latency_ms}`.
+- 요청 처리 규칙: `start_sec/end_sec` 모두 있고 `end_sec > start_sec`일 때만 자름, `apply_vad` 기본 true, VAD 실패/짧은 clean 구간은 전체 구간 fallback, `min_seconds` 미만은 422, 원격+로컬 모두 불가하면 503 `speaker_unavailable`.
+- 로그(양쪽): `.69` `~/workspace/momo-data/runtime/linux-port/speech.log`의 `embed: ... total_ms=... source=remote remote_ms=...`, `.70` `journalctl -u momo-embed.service`의 `embed duration_sec=... latency_ms=...`.
+
+### 5.3 실측 레이턴시
 
 | 확인 | 결과 |
 | --- | --- |
-| `/internal/v1/embed` (fangjun-sr-1.wav) | 192 dim, norm `1.0`, `clean_seconds=1.89`, `bucket_frames=200`, ~260ms(첫 호출 모델 로드 포함) |
-| `/internal/v1/embed` (leijun-sr-1.wav) | 192 dim, norm `1.0`, `clean_seconds=3.3`, `bucket_frames=400`, ~63ms |
-| 같은 화자 두 조각의 코사인 | ~0.9965 |
-| 다른 화자 코사인 | ~0.19 |
-| 구간 지정 `start_sec=0.2,end_sec=2.0,apply_vad=false` | 192 dim, norm `1.0`, `clean_seconds=1.8` |
-| 1초 무음 + `min_seconds=1.6` | HTTP 422 |
-| `--selftest` | `speaker.dim=192` 확인 |
-| 허브 `/v1/voiceprints/profiles/{id}/samples` | HTTP 200, `sample_count=1`, `quality.clean_seconds=1.89` (테스트 프로파일은 확인 후 삭제) |
+| 원격 `/embed` 직접 (fangjun-sr-1, 2.3s) | curl total 20~29ms, 서버 `latency_ms` 18.5~27.8ms |
+| 원격 `/embed` 직접 (leijun-sr-1, 4.2s) | curl total 33~43ms, 서버 `latency_ms` 31.5~41.3ms |
+| `.69` 브리지 `/internal/v1/embed` (fangjun, 3회) | HTTP 60~66ms, 브리지 `latency_ms` 19.7~24.6ms, 로그 `source=remote`, 원격 18.1~22.8ms |
+| 이전 `.69` 로컬 추론(참고) | 첫 호출 ~260ms(모델 로드 포함), 이후 ~63ms (3.3s 샘플) |
+| 허브 enrollment (`POST /v1/voiceprints/profiles/{id}/samples`) | HTTP 200, 전체 76.7ms, `quality.latency_ms=20.27ms` |
+| 차원/정규화 | 192차원, norm 1.0 (직접·브리지·enroll 모두) |
+| 토큰 없이 원격 `/embed` | HTTP 401 |
+| 화자 구분 | 같은 화자 다른 구간 cos ~0.9965, 다른 화자 ~0.19 |
 
-주의: CAM++ 임베딩은 Mac의 ReDimNet2+와 **벡터 공간이 다르다**. 이 허브에서 등록한 프로필은 CAM++ 기준으로 저장되므로, 나중에 `/transcribe-window`의 `speaker_embeddings`를 채울 때도 **같은 CAM++ 모델**을 써야 한다. 기존 Mac에서 등록한 ReDimNet2+ 프로필을 그대로 가져오는 경우 재등록이 필요하다. 현재 `/transcribe-window`는 여전히 `speaker_embeddings: []`를 반환하므로, 음성 지문 등록(owner 샘플 추가)은 되지만 녹음 전사에서 프로필 자동 매칭은 다화자/임베딩 포함 전사가 붙기 전까지 제한적이다.
+브리지 `latency_ms`는 추론(원격 왕복 포함) 시간이고, curl의 `time_total`은 ffmpeg 디코드/VAD/직렬화를 포함한 전체 HTTP 시간이다.
+
+주의: CAM++ 임베딩은 Mac ReDimNet2+와 벡터 공간이 다르다. 이 허브에 등록한 프로필은 CAM++ 기준이며, 나중에 `/transcribe-window`의 `speaker_embeddings`를 채울 때도 **같은 CAM++ 모델**을 써야 한다. 현재 `/transcribe-window`는 `speaker_embeddings: []`라 전사에서의 프로필 자동 매칭은 아직 제한적이다(등록 자체는 동작). 또 토큰은 현재 LAN HTTP로 전송되므로, 필요하면 나중에 TLS/ufw로 보호한다.
+
 ## 6. 음향 태그(AudioSet AST)
 
 CoreML `AcousticContextAnalyzer`는 527개 AudioSet 라벨을 정규화해 중국어 `label`/`scene_hints`로 매핑한다(`AcousticContextAnalyzer.swift`). 리눅스에서 같은 기능을 하려면:
@@ -160,20 +182,20 @@ CoreML `AcousticContextAnalyzer`는 527개 AudioSet 라벨을 정규화해 중�
 
 `Scripts/linux-port/speech_bridge_buzz.py`:
 
-- `--port`(기본 8769), `--data-dir`로 `api-key` 읽기, `--token` 또는 `MOMO_SPEECH_TOKEN`, `--buzz-url`(기본 `http://10.8.1.70:12301/v1/transcribe`)
+- `--port`(기본 8769), `--data-dir`로 `api-key` 읽기, `--token` 또는 `MOMO_SPEECH_TOKEN`, `--buzz-url`(기본 `http://10.8.1.70:12301/v1/transcribe`), `--embed-url`(기본 `http://10.8.1.70:12302/embed`)
 - `ffmpeg -v error -nostdin -i <path> -f s16le -ac 1 -ar 16000 -`로 디코드
 - VAD: 30ms RMS, 10번째 백분위 바닥 +10dB(최소 -50dBFS) 임계값, 0.4초 gap merge, 0.25초 minimum
 - 전사: 파일들을 PCM으로 이어 붙여 16k mono WAV로 만들어 BuzzASR에 raw POST, 응답의 `segments`를 `start_sec/end_sec/speaker_tag:"S01"/text`로 변환. 세그먼트가 없고 `text`만 있으면 전체 구간 1개로 반환
-- `/embed`: sherpa-onnx CAM++ 192-d L2 정규화 (위 5절), `/acoustic`: `total_windows=0`, `/unload`: `{ok:true}`
-- health: 모델 파일이 있으면 `redimnet_available=true`, 로드 후 `redimnet_loaded=true`, `speaker_model` 경로 포함
+- `/embed`: `.70`의 `momo-embed` 서비스로 CAM++ 192-d L2 추론 오프로드(위 5절), 실패 시 로컬 모델 fallback. `/acoustic`: `total_windows=0`, `/unload`: `{ok:true}`
+- health: 로컬 모델 또는 원격 embed URL이 있으면 `redimnet_available=true`, `embed_url`/`embed_mode`/`speaker_model` 포함
 - 동시 요청은 `ThreadingHTTPServer`로 처리하지만 우선순위/preemption은 없음(스파이크 한계)
 
 실측:
 
-- `--selftest`: `{"ffmpeg": true, "buzz_ok": true, "speaker": {"exists": true, "dim": 192}}`
+- `--selftest`: `{"ffmpeg": true, "buzz_ok": true, "speaker": {"exists": true, "dim": 192}, "embed_url": "http://10.8.1.70:12302/embed"}`
 - `/usr/share/sounds/alsa/Front_Left.wav` → 16k WAV 변환 후 VAD `has_speech=true`, 전사 `front left`
 - 허브 오디오 업로드 → 12초 뒤 `transcription_status`의 `done=1`, `sources`에 `[说话人 1] front left` 스팬 저장
-- 허브 `POST /v1/voiceprints/profiles` → `POST /v1/voiceprints/profiles/{id}/samples`(WAV) → 200, `sample_count=1`
+- 허브 `POST /v1/voiceprints/profiles` → `POST /v1/voiceprints/profiles/{id}/samples`(WAV) → 200, `sample_count=1`, `quality.latency_ms~20ms`, 로그 `source=remote`
 
 ## 8. 권장 순서
 

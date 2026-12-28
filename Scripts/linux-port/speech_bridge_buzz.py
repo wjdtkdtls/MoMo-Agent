@@ -238,12 +238,26 @@ def transcribe_window(client: BuzzClient, pcm: bytes) -> dict:
 
 
 class Bridge:
-    def __init__(self, token: str, buzz_url: str, *, speaker_model: str, speaker_threads: int = 2) -> None:
+    def __init__(
+        self,
+        token: str,
+        buzz_url: str,
+        *,
+        speaker_model: str,
+        speaker_threads: int = 2,
+        embed_url: str = "",
+        embed_token: str = "",
+        embed_timeout: float = 30.0,
+    ) -> None:
         self.token = token
         self.buzz = BuzzClient(buzz_url)
         self.last_used = time.time()
         self.speaker_model = speaker_model
         self.speaker_threads = max(1, int(speaker_threads))
+        self.embed_url = embed_url.strip()
+        self.embed_token = embed_token
+        self.embed_timeout = float(embed_timeout)
+        self._remote_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._extractor = None
         self._embed_lock = threading.Lock()
 
@@ -255,7 +269,7 @@ class Bridge:
             self._extractor = create_speaker_extractor(self.speaker_model, self.speaker_threads)
         return self._extractor
 
-    def _embed_pcm(self, pcm: bytes) -> list[float]:
+    def _embed_local(self, pcm: bytes) -> list[float]:
         extractor = self._get_extractor()
         stream = extractor.create_stream()
         stream.accept_waveform(SAMPLE_RATE, float_samples(pcm))
@@ -266,6 +280,38 @@ class Bridge:
         if len(vector) != EMBEDDING_DIM:
             raise RuntimeError(f"Speaker embedding model returned {len(vector)} dims, expected {EMBEDDING_DIM}")
         return l2_normalize(vector)
+
+    def _embed_remote(self, pcm: bytes) -> tuple[list[float], dict]:
+        headers = {"Content-Type": "application/octet-stream"}
+        if self.embed_token:
+            headers["Authorization"] = "Bearer " + self.embed_token
+        request = urllib.request.Request(self.embed_url, data=pcm, headers=headers, method="POST")
+        started = time.perf_counter()
+        with self._remote_opener.open(request, timeout=self.embed_timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        http_ms = (time.perf_counter() - started) * 1000.0
+        if not isinstance(payload, dict) or not isinstance(payload.get("embedding"), list):
+            raise ValueError("Remote embed service returned no embedding")
+        vector = [float(value) for value in payload["embedding"]]
+        if len(vector) != EMBEDDING_DIM:
+            raise ValueError(f"Remote embed returned {len(vector)} dims, expected {EMBEDDING_DIM}")
+        return l2_normalize(vector), {
+            "source": "remote",
+            "remote_ms": payload.get("latency_ms"),
+            "http_ms": round(http_ms, 2),
+        }
+
+    def _embed_vector(self, pcm: bytes) -> tuple[list[float], dict]:
+        if self.embed_url:
+            try:
+                return self._embed_remote(pcm)
+            except Exception as error:  # noqa: BLE001 - fall back to the local model if present
+                logging.warning("Remote speaker embedding failed (%s): %s", self.embed_url, error)
+                if not self._speaker_model_available():
+                    raise SpeakerModelUnavailable(
+                        f"Remote speaker embedding unavailable ({error}) and no local model at {self.speaker_model}"
+                    ) from error
+        return self._embed_local(pcm), {"source": "local"}
 
     def embed(self, request: dict) -> dict:
         audio_path = request.get("audio_path")
@@ -301,6 +347,7 @@ class Bridge:
             raise ValueError(f"Audio too short: {full_duration:.2f}s (need {min_seconds:.2f}s)")
 
         started = time.perf_counter()
+        embed_meta: list[dict] = []
         with self._embed_lock:
             if clean_sec > 9.0:
                 values = samples_of(clean_pcm)
@@ -313,15 +360,24 @@ class Bridge:
                 accumulator = [0.0] * EMBEDDING_DIM
                 for position in positions:
                     window_pcm = clean_pcm[position * 2 : (position + window_samples) * 2]
-                    vector = self._embed_pcm(window_pcm)
+                    vector, meta = self._embed_vector(window_pcm)
+                    embed_meta.append(meta)
                     accumulator = [left + right for left, right in zip(accumulator, vector)]
                 embedding = l2_normalize(accumulator)
                 bucket_frames = 600
             else:
-                embedding = self._embed_pcm(clean_pcm)
+                embedding, meta = self._embed_vector(clean_pcm)
+                embed_meta.append(meta)
                 bucket_frames = 200 if clean_sec < 3.0 else 400 if clean_sec < 5.0 else 600
         latency_ms = (time.perf_counter() - started) * 1000.0
         stats = detect_speech(clean_pcm)
+        remote_ms = [float(meta["remote_ms"]) for meta in embed_meta if meta.get("remote_ms") is not None]
+        source = ",".join(sorted({str(meta.get("source")) for meta in embed_meta}))
+        logging.info(
+            "embed: dim=%d clean_seconds=%.3f total_ms=%.2f source=%s remote_ms=%s",
+            len(embedding), clean_sec, latency_ms, source,
+            round(sum(remote_ms), 2) if remote_ms else "-",
+        )
         return {
             "embedding": embedding,
             "clean_seconds": round(clean_sec, 3),
@@ -333,16 +389,17 @@ class Bridge:
 
     def health(self) -> dict:
         model_available = self._speaker_model_available()
+        remote_configured = bool(self.embed_url)
         return {
             "models_root": "buzzasr+energy-vad",
             "silero_available": True,
             "moss_available": True,
-            "redimnet_available": model_available,
+            "redimnet_available": model_available or remote_configured,
             "audio_set_available": False,
             "sound_analysis_available": False,
             "silero_loaded": True,
             "moss_loaded": True,
-            "redimnet_loaded": self._extractor is not None,
+            "redimnet_loaded": self._extractor is not None or remote_configured,
             "audio_set_loaded": False,
             "moss_accelerator_mask": 0,
             "redimnet_accelerator_mask": 0,
@@ -353,6 +410,8 @@ class Bridge:
             "buzz_url": self.buzz.url,
             "speaker_model": self.speaker_model,
             "speaker_model_available": model_available,
+            "embed_url": self.embed_url,
+            "embed_mode": "remote" if remote_configured else "local",
         }
 
 
@@ -461,6 +520,13 @@ def main() -> int:
     parser.add_argument("--buzz-url", default=BUZZ_URL)
     parser.add_argument("--speaker-model", default=os.environ.get("MOMO_SPEAKER_MODEL"))
     parser.add_argument("--speaker-threads", type=int, default=int(os.environ.get("MOMO_SPEAKER_THREADS", "2")))
+    parser.add_argument(
+        "--embed-url",
+        default=os.environ.get("MOMO_EMBED_URL", "http://10.8.1.70:12302/embed"),
+        help="Remote speaker embedding endpoint (empty string forces local inference)",
+    )
+    parser.add_argument("--embed-token", default=os.environ.get("MOMO_EMBED_TOKEN", ""))
+    parser.add_argument("--embed-timeout", type=float, default=float(os.environ.get("MOMO_EMBED_TIMEOUT", "30")))
     parser.add_argument("--selftest", action="store_true", help="Check ffmpeg/BuzzASR/speaker model and exit")
     args = parser.parse_args()
     data_dir = args.data_dir or (Path.home() / "workspace/momo-data")
@@ -479,7 +545,7 @@ def main() -> int:
             speaker["error"] = str(error)
         print(json.dumps({"ffmpeg": subprocess.run(["ffmpeg", "-version"], capture_output=True).returncode == 0,
                           "buzz_ok": isinstance(result, dict), "buzz_url": args.buzz_url,
-                          "speaker": speaker}, ensure_ascii=False))
+                          "speaker": speaker, "embed_url": args.embed_url}, ensure_ascii=False))
         return 0
 
     token = args.token
@@ -488,12 +554,20 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        handler_class(Bridge(token, args.buzz_url, speaker_model=speaker_model, speaker_threads=args.speaker_threads)),
+        handler_class(Bridge(
+            token,
+            args.buzz_url,
+            speaker_model=speaker_model,
+            speaker_threads=args.speaker_threads,
+            embed_url=args.embed_url,
+            embed_token=args.embed_token or token,
+            embed_timeout=args.embed_timeout,
+        )),
     )
     server.daemon_threads = True
     logging.info(
-        "Linux speech bridge (BuzzASR) listening on %s:%d, buzz=%s, speaker_model=%s",
-        args.host, args.port, args.buzz_url, speaker_model,
+        "Linux speech bridge (BuzzASR) listening on %s:%d, buzz=%s, speaker_model=%s, embed_url=%s",
+        args.host, args.port, args.buzz_url, speaker_model, args.embed_url or "(local)",
     )
     try:
         server.serve_forever()

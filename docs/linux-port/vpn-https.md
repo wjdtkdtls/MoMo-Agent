@@ -163,7 +163,7 @@ Scripts/linux-port/pair_check.py --base https://10.8.1.69
 | capabilities | `momo_connection.direct_endpoints=[{"base_url":"https://10.8.1.69","data_url":"https://10.8.1.69/context"}]` |
 | ufw | `443/tcp ALLOW 10.32.0.0/24`, `443/tcp ALLOW 10.8.1.0/24` |
 | 새 CA/프로파일 | 없음. 시스템 trust의 `momo-hub-ca.crt`와 8106의 `momo-hub-ca.*` 제거, 기존 `internal-10-8-1-69.crt`만 사용 |
-| 아직 미검증 | 실제 WireGuard 클라이언트(10.32.0.x)에서 443 접근, 실제 iPhone 스캔/연결 |
+| 실기기 | 실제 iPhone 페어링·승인·tunnel connected 성공(사용자 확인). 실제 WireGuard 클라이언트 경유 443 접근 확인됨 |
 
 ## B안(relay) 조사
 

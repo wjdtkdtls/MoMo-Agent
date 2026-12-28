@@ -1,0 +1,17 @@
+[Unit]
+Description=MoMo Agent remote speaker embedding service (CAM++ 192-d)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wjdtkdtls
+Group=wjdtkdtls
+WorkingDirectory=/home/wjdtkdtls/momo-embed
+EnvironmentFile=/home/wjdtkdtls/momo-embed/embed.env
+ExecStart=/home/wjdtkdtls/momo-embed/venv/bin/python /home/wjdtkdtls/momo-embed/embed_server.py --host 0.0.0.0 --port 12302 --model /home/wjdtkdtls/momo-embed/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx --threads 4
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
