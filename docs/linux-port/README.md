@@ -12,9 +12,10 @@ Mac 앱 없이 리눅스에서 **Python 게이트웨이 + Context 서버 + Acces
 - 페어링 초대 → iPhone과 같은 `/pair/requests` → 6자리 코드 로컬 승인 → `/pair/requests/{id}`의 `connection` 수신 → `/v1/capabilities` → `/context/v1/status` → `/momo/v1/conversation/snapshot` → `/context/v1/sources` 통과
 - Access를 통해 실제 vLLM 모델로 채팅 메시지 전송 및 SSE 응답 수신
 - `AudioSetAST`/MOSS CoreML 대신 BuzzASR(`10.8.1.70:12301`)을 `MacSpeechHTTPServer` 계약으로 감싼 브리지로 오디오 청크 업로드 → VAD → 전사 → `sources`/`spans` 저장까지 end-to-end 통과
+- 화자 임베딩 `/internal/v1/embed`는 sherpa-onnx 3D-Speaker CAM++(192-d L2)로 구현. 허브 `POST /v1/voiceprints/profiles/{id}/samples` 등록 200 확인
 - 리눅스 Swift 6.0으로는 현재 Swift 패키지들이 그대로 빌드되지 않음(툴체인 6.2 필요, CoreML 패키지는 Apple 전용). **허브 자체에는 Swift가 필요 없다.**
 
-아직 없는 것: 실제 iPhone의 WireGuard VPN 경유 페어링(HTTPS·페어링 경로는 로컬 curl로 검증 완료), CoreML 수준의 다화자/화자임베딩/어쿠스틱 태깅, 웹 UI.
+아직 없는 것: 실제 iPhone의 WireGuard VPN 경유 페어링/화자 등록 재시도(HTTPS·페어링·enroll 경로는 로컬 curl로 검증 완료), CoreML 수준의 다화자 분리/전사 화자 임베딩 매칭/어쿠스틱 태깅, 웹 UI.
 
 ## 빠른 시작
 
@@ -26,13 +27,16 @@ uv run --no-project --python 3.14 Apps/MacApp/Runtime/momo_agent.py init --data-
 # profile/config.yaml, profile/.env (OPENAI_API_KEY) 설정 후
 uv run --no-project --python 3.14 Apps/MacApp/Runtime/momo_agent.py prepare --data-dir ~/workspace/momo-data
 
-# 2) 허브 기동 (게이트웨이 + Access + BuzzASR 브리지)
+# 2) 화자 임베딩 모델 준비 (sherpa-onnx + CAM++ ONNX, runtime venv에 설치)
+Scripts/linux-port/setup-speaker-embedding.sh
+
+# 3) 허브 기동 (게이트웨이 + Access + BuzzASR 브리지)
 Scripts/linux-port/start-hub.sh
 
-# 3) 로컬 루프백 페어링 계약 자가검증 (iPhone과 같은 HTTP 경로, 테스트 기기 자동 승인/폐기)
+# 4) 로컬 루프백 페어링 계약 자가검증 (iPhone과 같은 HTTP 경로, 테스트 기기 자동 승인/폐기)
 Scripts/linux-port/pair_check.py
 
-# 4) Caddy HTTPS https://10.8.1.69:443 -> Access 127.0.0.1:8767, Access external 연결
+# 5) Caddy HTTPS https://10.8.1.69:443 -> Access 127.0.0.1:8767, Access external 연결
 #    기존 baby-photos/cert.pem + key.pem 재사용 (새 CA/프로파일 배포 없음)
 Scripts/linux-port/https-ingress.sh up
 
@@ -61,7 +65,8 @@ WireGuard VPN 경로의 전체 설계·기존 인증서 재사용/ufw/검증 결
 | [stop-hub.sh](../../Scripts/linux-port/stop-hub.sh) | `start-hub.sh`가 띄운 프로세스만 PID 파일로 종료 |
 | [invite.py](../../Scripts/linux-port/invite.py) | Access control API로 페어링 초대 생성, QR PNG(`qrencode`), 대기 중인 기기 승인 |
 | [pair_check.py](../../Scripts/linux-port/pair_check.py) | 루프백 또는 `--base https://...` HTTPS 경로로 페어링부터 snapshot까지 계약 검증 후 테스트 기기 폐기 |
-| [speech_bridge_buzz.py](../../Scripts/linux-port/speech_bridge_buzz.py) | BuzzASR + 에너지 VAD로 `/internal/v1/*`를 제공하는 스파이크 브리지 |
+| [speech_bridge_buzz.py](../../Scripts/linux-port/speech_bridge_buzz.py) | BuzzASR + 에너지 VAD + sherpa-onnx CAM++ 192-d `/internal/v1/embed`를 제공하는 스파이크 브리지 |
+| [setup-speaker-embedding.sh](../../Scripts/linux-port/setup-speaker-embedding.sh) | runtime venv에 `sherpa-onnx==2.0.4` 설치 + CAM++ ONNX 모델 다운로드(sha256 검증) |
 | [make-private-ca.sh](../../Scripts/linux-port/make-private-ca.sh) | (선택 fallback) 사설 CA와 SAN IP:10.8.1.69 서버 인증서·iOS `.mobileconfig` 생성. 현재는 기존 `baby-photos` 인증서를 재사용하므로 호출하지 않음 |
 | [https-ingress.sh](../../Scripts/linux-port/https-ingress.sh) | 기존 `baby-photos/cert.pem`+`key.pem`으로 Caddy를 `https://10.8.1.69:443`에 띄워 Access `127.0.0.1:8767`로 프록시 + Access external tunnel 연결 + ufw 443 규칙 |
 | [install-caddy-dns.sh](../../Scripts/linux-port/install-caddy-dns.sh) | (선택지) DNS-01 provider 모듈이 포함된 Caddy를 `/usr/local/bin/caddy`에 설치 + 443 바인딩 capability 설정 |

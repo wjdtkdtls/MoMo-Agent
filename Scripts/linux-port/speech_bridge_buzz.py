@@ -6,9 +6,9 @@ The Python runtime (`Apps/MacApp/Context/audio_pipeline.py:MacSpeechBridgeClient
 that contract on Linux: ffmpeg decodes audio to 16 kHz mono, an energy VAD stands in for
 Silero, and `/v1/transcribe` on BuzzASR stands in for MOSS-Transcribe-Diarize.
 
-Shortcut: no speaker separation (every segment is S01), no voiceprint embeddings, no AudioSet
-acoustic tags. Upgrade to a MOSS/ONNX or ReDimNet backend behind the same routes; see
-docs/linux-port/speech-pipeline.md.
+Speaker embeddings (`/internal/v1/embed`) use sherpa-onnx 3D-Speaker CAM++ (192-d, L2-normalized)
+on CPU instead of CoreML ReDimNet2+. Shortcut: no speaker separation in transcripts (every segment
+is S01) and no AudioSet acoustic tags. See docs/linux-port/speech-pipeline.md.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -32,6 +33,12 @@ from urllib.parse import urlsplit
 SAMPLE_RATE = 16_000
 FRAME_SAMPLES = 480  # 30 ms
 BUZZ_URL = os.environ.get("BUZZASR_URL", "http://10.8.1.70:12301/v1/transcribe")
+EMBEDDING_DIM = 192
+DEFAULT_SPEAKER_MODEL = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
+
+class SpeakerModelUnavailable(RuntimeError):
+    pass
 
 
 def decode_pcm(path: str) -> bytes:
@@ -79,6 +86,53 @@ def overall_rms_db(pcm: bytes) -> float:
         return -90.0
     rms = math.sqrt(sum(sample * sample for sample in values) / len(values))
     return 20.0 * math.log10(max(rms, 1.0) / 32768.0)
+
+
+def slice_pcm(pcm: bytes, start_sec: float, end_sec: float) -> bytes:
+    total = len(samples_of(pcm)) / SAMPLE_RATE
+    start = max(0.0, min(total, float(start_sec)))
+    end = max(0.0, min(total, float(end_sec)))
+    if end <= start:
+        return b""
+    return pcm[int(round(start * SAMPLE_RATE)) * 2 : int(round(end * SAMPLE_RATE)) * 2]
+
+
+def float_samples(pcm: bytes) -> list[float]:
+    return [sample / 32768.0 for sample in samples_of(pcm)]
+
+
+def l2_normalize(vector: list[float]) -> list[float]:
+    norm = math.sqrt(sum(value * value for value in vector))
+    if not norm or not math.isfinite(norm):
+        raise ValueError("Speaker embedding has zero or non-finite norm")
+    return [value / norm for value in vector]
+
+
+def clean_speech_pcm(pcm: bytes) -> tuple[bytes, dict]:
+    detection = detect_speech(pcm)
+    parts = [slice_pcm(pcm, item["start_sec"], item["end_sec"]) for item in detection.get("intervals") or []]
+    return b"".join(parts), detection
+
+
+def create_speaker_extractor(model_path: str, num_threads: int):
+    if not model_path or not Path(model_path).is_file():
+        raise SpeakerModelUnavailable(f"Speaker embedding model not found: {model_path}")
+    try:
+        import sherpa_onnx
+    except Exception as error:  # noqa: BLE001 - surface a clear 503 instead of 501/500
+        raise SpeakerModelUnavailable(f"sherpa_onnx is not installed: {error}") from error
+    config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+        model=str(model_path),
+        num_threads=max(1, int(num_threads)),
+        provider="cpu",
+        debug=False,
+    )
+    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+    if int(extractor.dim) != EMBEDDING_DIM:
+        raise SpeakerModelUnavailable(
+            f"Speaker embedding model dimension is {extractor.dim}, expected {EMBEDDING_DIM}"
+        )
+    return extractor
 
 
 def detect_speech(pcm: bytes) -> dict:
@@ -184,22 +238,111 @@ def transcribe_window(client: BuzzClient, pcm: bytes) -> dict:
 
 
 class Bridge:
-    def __init__(self, token: str, buzz_url: str) -> None:
+    def __init__(self, token: str, buzz_url: str, *, speaker_model: str, speaker_threads: int = 2) -> None:
         self.token = token
         self.buzz = BuzzClient(buzz_url)
         self.last_used = time.time()
+        self.speaker_model = speaker_model
+        self.speaker_threads = max(1, int(speaker_threads))
+        self._extractor = None
+        self._embed_lock = threading.Lock()
+
+    def _speaker_model_available(self) -> bool:
+        return bool(self.speaker_model) and Path(self.speaker_model).is_file()
+
+    def _get_extractor(self):
+        if self._extractor is None:
+            self._extractor = create_speaker_extractor(self.speaker_model, self.speaker_threads)
+        return self._extractor
+
+    def _embed_pcm(self, pcm: bytes) -> list[float]:
+        extractor = self._get_extractor()
+        stream = extractor.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, float_samples(pcm))
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            raise ValueError("Audio too short for speaker embedding")
+        vector = [float(value) for value in extractor.compute(stream)]
+        if len(vector) != EMBEDDING_DIM:
+            raise RuntimeError(f"Speaker embedding model returned {len(vector)} dims, expected {EMBEDDING_DIM}")
+        return l2_normalize(vector)
+
+    def embed(self, request: dict) -> dict:
+        audio_path = request.get("audio_path")
+        if not audio_path:
+            raise ValueError("audio_path is required")
+        pcm = decode_pcm(str(audio_path))
+        start_sec = request.get("start_sec")
+        end_sec = request.get("end_sec")
+        if start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
+            pcm = slice_pcm(pcm, float(start_sec), float(end_sec))
+        max_samples = 60 * SAMPLE_RATE
+        if len(samples_of(pcm)) > max_samples:
+            pcm = pcm[: max_samples * 2]
+        full_duration = len(samples_of(pcm)) / SAMPLE_RATE
+        apply_vad = bool(request.get("apply_vad", True))
+        min_seconds = float(request.get("min_seconds", 1.6))
+        clean_pcm, clean_sec = pcm, full_duration
+        if apply_vad:
+            try:
+                candidate, _ = clean_speech_pcm(pcm)
+                candidate_sec = len(samples_of(candidate)) / SAMPLE_RATE
+                if candidate_sec >= min_seconds:
+                    clean_pcm, clean_sec = candidate, candidate_sec
+                elif full_duration < min_seconds:
+                    raise ValueError(
+                        f"Audio too short: {candidate_sec:.2f}s clean, {full_duration:.2f}s total (need {min_seconds:.2f}s)"
+                    )
+            except ValueError:
+                raise
+            except Exception as error:  # noqa: BLE001 - VAD failure must degrade, not fail the request
+                logging.warning("Voiceprint VAD failed, using full clip: %s", error)
+        elif full_duration < min_seconds:
+            raise ValueError(f"Audio too short: {full_duration:.2f}s (need {min_seconds:.2f}s)")
+
+        started = time.perf_counter()
+        with self._embed_lock:
+            if clean_sec > 9.0:
+                values = samples_of(clean_pcm)
+                window_samples = 6 * SAMPLE_RATE
+                positions = [
+                    0,
+                    max(0, (len(values) - window_samples) // 2),
+                    max(0, len(values) - window_samples),
+                ]
+                accumulator = [0.0] * EMBEDDING_DIM
+                for position in positions:
+                    window_pcm = clean_pcm[position * 2 : (position + window_samples) * 2]
+                    vector = self._embed_pcm(window_pcm)
+                    accumulator = [left + right for left, right in zip(accumulator, vector)]
+                embedding = l2_normalize(accumulator)
+                bucket_frames = 600
+            else:
+                embedding = self._embed_pcm(clean_pcm)
+                bucket_frames = 200 if clean_sec < 3.0 else 400 if clean_sec < 5.0 else 600
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        stats = detect_speech(clean_pcm)
+        return {
+            "embedding": embedding,
+            "clean_seconds": round(clean_sec, 3),
+            "snr_db": round(float(stats["snr_db"]), 2),
+            "rms_db": round(overall_rms_db(clean_pcm), 2),
+            "bucket_frames": bucket_frames,
+            "latency_ms": round(latency_ms, 2),
+        }
 
     def health(self) -> dict:
+        model_available = self._speaker_model_available()
         return {
             "models_root": "buzzasr+energy-vad",
             "silero_available": True,
             "moss_available": True,
-            "redimnet_available": False,
+            "redimnet_available": model_available,
             "audio_set_available": False,
             "sound_analysis_available": False,
             "silero_loaded": True,
             "moss_loaded": True,
-            "redimnet_loaded": False,
+            "redimnet_loaded": self._extractor is not None,
             "audio_set_loaded": False,
             "moss_accelerator_mask": 0,
             "redimnet_accelerator_mask": 0,
@@ -208,6 +351,8 @@ class Bridge:
             "thermal_state": "nominal",
             "engine": "buzzasr+energy-vad",
             "buzz_url": self.buzz.url,
+            "speaker_model": self.speaker_model,
+            "speaker_model_available": model_available,
         }
 
 
@@ -287,13 +432,15 @@ def handler_class(bridge: Bridge):
                         "elapsed_sec": round(time.perf_counter() - started, 3),
                     })
                 elif path == "/internal/v1/embed":
-                    self.fail(501, "not_implemented", "Speaker embeddings are not implemented by the BuzzASR bridge")
+                    self.send_json(200, bridge.embed(request))
                 elif path == "/internal/v1/unload":
                     self.send_json(200, {"ok": True})
                 else:
                     self.fail(404, "not_found", f"Unknown route: POST {path}")
             except urllib.error.HTTPError as error:
                 self.fail(503, "speech_unavailable", f"BuzzASR HTTP {error.code}")
+            except SpeakerModelUnavailable as error:
+                self.fail(503, "speaker_unavailable", str(error))
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
                 self.fail(503, "speech_unavailable", str(error))
             except (KeyError, TypeError, ValueError) as error:
@@ -312,23 +459,42 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, help="Read the runtime api-key from <data-dir>/api-key")
     parser.add_argument("--token", default=os.environ.get("MOMO_SPEECH_TOKEN", ""))
     parser.add_argument("--buzz-url", default=BUZZ_URL)
-    parser.add_argument("--selftest", action="store_true", help="Check ffmpeg/BuzzASR and exit")
+    parser.add_argument("--speaker-model", default=os.environ.get("MOMO_SPEAKER_MODEL"))
+    parser.add_argument("--speaker-threads", type=int, default=int(os.environ.get("MOMO_SPEAKER_THREADS", "2")))
+    parser.add_argument("--selftest", action="store_true", help="Check ffmpeg/BuzzASR/speaker model and exit")
     args = parser.parse_args()
+    data_dir = args.data_dir or (Path.home() / "workspace/momo-data")
+    speaker_model = args.speaker_model or str(
+        data_dir / "runtime/linux-port/models" / DEFAULT_SPEAKER_MODEL
+    )
 
     if args.selftest:
         probe = pcm_wav(bytes(FRAME_SAMPLES * 2 * 2))
         result = BuzzClient(args.buzz_url, timeout=15).transcribe(probe)
+        speaker = {"model": speaker_model, "exists": Path(speaker_model).is_file()}
+        try:
+            extractor = create_speaker_extractor(speaker_model, args.speaker_threads)
+            speaker["dim"] = int(extractor.dim)
+        except Exception as error:  # noqa: BLE001 - report the reason in the selftest JSON
+            speaker["error"] = str(error)
         print(json.dumps({"ffmpeg": subprocess.run(["ffmpeg", "-version"], capture_output=True).returncode == 0,
-                          "buzz_ok": isinstance(result, dict), "buzz_url": args.buzz_url}, ensure_ascii=False))
+                          "buzz_ok": isinstance(result, dict), "buzz_url": args.buzz_url,
+                          "speaker": speaker}, ensure_ascii=False))
         return 0
 
     token = args.token
     if not token and args.data_dir:
         token = (args.data_dir / "api-key").read_text(encoding="utf-8").strip()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    server = ThreadingHTTPServer((args.host, args.port), handler_class(Bridge(token, args.buzz_url)))
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        handler_class(Bridge(token, args.buzz_url, speaker_model=speaker_model, speaker_threads=args.speaker_threads)),
+    )
     server.daemon_threads = True
-    logging.info("Linux speech bridge (BuzzASR) listening on %s:%d, buzz=%s", args.host, args.port, args.buzz_url)
+    logging.info(
+        "Linux speech bridge (BuzzASR) listening on %s:%d, buzz=%s, speaker_model=%s",
+        args.host, args.port, args.buzz_url, speaker_model,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

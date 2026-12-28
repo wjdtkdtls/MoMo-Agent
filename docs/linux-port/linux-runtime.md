@@ -14,13 +14,14 @@
 | dsh | `@deepseek-ai/dsh` 0.2.2-rc.5 (runtime에 준비됨) |
 | 모델 엔드포인트 | `http://10.8.1.70:8011/v1`, `deepseek-v4.1-flash`, Bearer 키는 `profile/.env` |
 | STT | BuzzASR `http://10.8.1.70:12301/v1/transcribe` (한국어) |
+| 화자 임베딩 | `sherpa-onnx 2.0.4` + 3D-Speaker CAM++ ONNX(192-d), `runtime/linux-port/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx` |
 | ffmpeg | `/usr/bin/ffmpeg` (오디오 디코드) |
 | qrencode | `/usr/bin/qrencode` (초대 QR PNG) |
 | socat | `/usr/bin/socat` (`expose-tailnet.sh`) |
 
 `uv`는 PATH에 없어서 셸에서 `~/.local/bin`을 먼저 넣었다. `uv run --no-project --python 3.14 ...`의 첫 실행은 래퍼용 CPython 3.14.4를 내려받았고, 실제 게이트웨이는 미리 준비된 venv의 Python 3.14.9로 실행됐다.
 
-runtime venv에는 Access가 필요로 하는 패키지가 이미 들어 있었다: `aiohttp 3.14.3`, `aiortc 1.15.0`, `cryptography 50.0.1`. `momo_agent.py prepare`만으로 Access 서버까지 실행 가능했다.
+runtime venv에는 Access가 필요로 하는 패키지가 이미 들어 있었다: `aiohttp 3.14.3`, `aiortc 1.15.0`, `cryptography 50.0.1`. `momo_agent.py prepare`만으로 Access 서버까지 실행 가능했다. 화자 임베딩용 `sherpa-onnx==2.0.4`는 `setup-speaker-embedding.sh`로 별도 설치했다(requirements.lock은 변경하지 않음).
 
 ## 2. 포트와 프로세스
 
@@ -123,10 +124,13 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 브리지 단독 호출(1.48초 16kHz mono WAV):
 
-- `GET /internal/v1/health` → `silero_available=true`, `moss_available=true`, `redimnet_available=false`, `engine="buzzasr+energy-vad"`
+- `GET /internal/v1/health` → `silero_available=true`, `moss_available=true`, `redimnet_available=true`, `engine="buzzasr+energy-vad"`
 - `POST /internal/v1/vad` → `has_speech=true`, `speech_seconds=1.23`, `intervals=[{start_sec:0.03,end_sec:1.26}]`, `engine="energy-vad"`
 - `POST /internal/v1/transcribe-window` → `segments=[{start_sec:0.0,end_sec:0.86,speaker_tag:"S01",text:"front left"}]`, `raw_text="front left"`
 - `POST /internal/v1/dictate` → `text="front left"`
+- `POST /internal/v1/embed` (실제 음성 `fangjun-sr-1.wav`, 2.3s) → 192차원, L2 norm `1.0`, `clean_seconds=1.89`, `bucket_frames=200`
+- `POST /internal/v1/embed` (다른 화자 `leijun-sr-1.wav`) → 192차원, norm `1.0`, 두 화자 간 코사인 ~0.19, 같은 화자 다른 구간 ~0.9965
+- 허브 `POST /v1/voiceprints/profiles/{id}/samples` → HTTP 200, `sample_count=1` (테스트 프로파일은 삭제)
 
 허브 경유(오디오 업로드 → 비동기 처리):
 
@@ -157,7 +161,7 @@ $RUNTIME Scripts/linux-port/speech_bridge_buzz.py --selftest
 
 - 실제 TestFlight iPhone으로 WireGuard VPN + 기존 인증서 재사용 IP SAN HTTPS(`https://10.8.1.69`) 페어링/전송 (HTTPS 경로는 [vpn-https.md](vpn-https.md)에서 로컬 검증)
 - m4a/AAC 등 실제 Watch/iPhone 오디오 청크 디코드 (ffmpeg가 있으므로 가능할 것으로 보지만 실청크 미검증)
-- 한국어 음성 품질, 다화자 분리, 화자 임베딩/음성 지문
+- 한국어 음성 품질, 다화자 분리, 전사 `speaker_embeddings`와 CAM++ 등록 프로필의 자동 매칭
 - iPhone 앱이 `capabilities`의 `momo_connection.direct_endpoints`를 받아 실제 경로 전환에 쓰는지 (external HTTPS에서 `base_url`/`data_url`이 채워지는 것 자체는 확인)
 - APNs 푸시, 커넥터(메일/Feishu), life illustrations, 예약 작업의 실제 실행
 - liveness/재시작 후 자동 복구(재페어링 없이 reconnect)

@@ -2,7 +2,7 @@
 
 Mac은 `MoMoMacSpeech`가 CoreML/ANE로 네 가지 모델을 돌린다. 리눅스 허브는 이 모델들을 그대로 쓸 수 없으므로, **같은 loopback HTTP 계약을 유지하는 별도 프로세스**로 대체한다. Python 런타임(`Apps/MacApp/Context/audio_pipeline.py`, `context_server.py`)은 수정할 필요가 없다.
 
-이번 스파이크는 BuzzASR + 에너지 VAD 브리지(`Scripts/linux-port/speech_bridge_buzz.py`)로 계약과 end-to-end 경로를 검증했다. 이 문서는 그 계약과 다음 단계 선택지를 정리한다.
+이번 스파이크는 BuzzASR + 에너지 VAD 브리지(`Scripts/linux-port/speech_bridge_buzz.py`)로 계약과 end-to-end 경로를 검증했다. 화자 임베딩(`/internal/v1/embed`)은 sherpa-onnx 3D-Speaker CAM++ ONNX(192차원, L2 정규화)로 구현했다. 이 문서는 그 계약과 다음 단계 선택지를 정리한다.
 
 ## 1. 현재 Mac 음성 구성
 
@@ -70,7 +70,7 @@ BuzzASR 서비스: `POST http://10.8.1.70:12301/v1/transcribe` (한국어 전용
 | --- | --- | --- |
 | VAD가 없음 | 30ms RMS + 바닥 대비 임계값 + gap merge 에너지 VAD | Silero VAD ONNX(`snakers4/silero-vad`, CPU)로 교체. `min_speech_sec=0.25`, `min_silence_sec=0.50` 등 기존 파라미터에 맞춤 |
 | 화자 분리 없음 | 모든 구간 `S01` | 아래 3.1 참고 |
-| 화자 임베딩 없음 | `/embed`가 501 | ReDimNet2+ ONNX 또는 대체 임베딩 모델 |
+| 화자 임베딩 | sherpa-onnx 3D-Speaker CAM++ ONNX, 192-d L2 정규화 (**구현**) | 전사 세그먼트의 `speaker_embeddings`에도 같은 CAM++ 임베딩을 채우면 화자 매칭까지 동작 |
 | hotwords/언어 힌트 없음 | 무시 | MOSS 또는 BuzzASR의 지원 형식이 확인되면 전달 |
 | 원본 다화자/시간 정밀도 | `segments`의 시작/끝만 사용 | MOSS가 더 정확할 수 있음 |
 | 한국어 외 언어 | 서비스 특성에 따름 | 다국어 필요 시 MOSS |
@@ -103,16 +103,50 @@ ONNX/MOSS 브리지에서 처리할 일:
 - 60초 창이 300초 타임아웃 안에 끝나는지 벤치마크. 느리면 `window_max_seconds`를 낮추거나 live/backfill 우선순위 큐를 구현(현재 Swift 서버에는 dictate > live > backfill preemption이 있음. Python 브리지는 별도 큐가 필요)
 - 긴 창은 `allow_bisect_retry`처럼 실패 시 분할 재시도( Context 서버가 다중 청크 실패 시 단일 청크로 isolate retry를 이미 함)
 
-## 5. 화자 임베딩(ReDimNet2+) 대체
+## 5. 화자 임베딩(ReDimNet2+ → sherpa-onnx CAM++)
 
-Mac은 ReDimNet2+ LMFT B6 192차원 임베딩을 쓴다. `/internal/v1/embed` 응답은 `embedding` 192 floats(L2 정규화), `clean_seconds`, `snr_db`, `rms_db`, `bucket_frames`, `latency_ms`다.
+Mac은 ReDimNet2+ LMFT B6 192차원 임베딩을 쓴다. 리눅스 브리지는 **sherpa-onnx 3D-Speaker CAM++ ONNX**
+(`3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`, 192차원)를 CPU에서 실행하고 결과를 L2 정규화한다.
+`/internal/v1/embed`의 응답 스키마는 Mac의 `SpeakerEmbeddingResult`와 동일한 snake_case 필드다.
 
-선택지:
+```json
+{
+  "embedding": [192 floats, L2-normalized],
+  "clean_seconds": 1.89,
+  "snr_db": 30.1,
+  "rms_db": -18.6,
+  "bucket_frames": 200,
+  "latency_ms": 36.28
+}
+```
 
-- Hugging Face에 ReDimNet2+ 계열 ONNX/가중치 후보가 있다: `suprim/redimnet2-plus-onnx`, `lab260/redimnet2-plus`, `Wespeaker/wespeaker-voxceleb-redimnet2-B6-LMFT` 등. **Mac 번들과 동일한 모델(특히 LMFT B6)의 ONNX export인지 확인**하고, 192차원·입력 전처리(mel/window)를 맞춰야 한다.
-- MOSS 화자 태그(`S01`, `S02`)만으로 UI 라벨을 만들고, 음성 지문 등록/매칭은 임베딩 모델이 준비될 때까지 비활성화할 수 있다. 이 경우 기존 Mac에서 등록한 프로필과 비교하지 않는 편이 안전하다.
-- 임베딩 모델을 바꾸면 벡터 공간이 바뀐다. 기존 `voiceprints`의 프로필 임베딩과의 코사인 유사도를 그대로 쓰면 안 되고, 재등록이 필요하다. 새 리눅스 허브를 처음부터 시작하면 이 문제가 없다.
+- 요청은 `{audio_path, start_sec?, end_sec?, apply_vad?, min_seconds?}`.
+- `start_sec`/`end_sec`가 있고 `end_sec > start_sec`이면 먼저 그 구간을 자른다(Mac과 동일).
+- 오디오는 ffmpeg로 16kHz mono로 디코드하고 최대 60초로 자른다.
+- `apply_vad=true`(기본)이면 에너지 VAD로 무음 구간을 제거해 `min_seconds`(기본 1.6초) 이상이면 그 clean 구간을 사용하고, 부족하면 전체 구간으로 fail-open degrade한다. VAD 처리 중 예외가 나도 전체 구간으로 계속 진행한다(501/에러로 죽지 않음).
+- clean 구간이 9초를 넘으면 Mac처럼 6초 창 3개(앞/중간/뒤)의 임베딩을 평균해 다시 L2 정규화한다.
+- `min_seconds`보다 짧으면 422 `invalid_request`("Audio too short...")를 반환한다. 모델/`sherpa_onnx`가 없으면 501이 아니라 503 `speaker_unavailable`을 반환한다.
+- 모델 경로 기본값: `<data-dir>/runtime/linux-port/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx`
+  - 런타임 인자 `--speaker-model`, 환경변수 `MOMO_SPEAKER_MODEL`로 변경 가능
+  - `--speaker-threads`/`MOMO_SPEAKER_THREADS`로 CPU 스레드 수 조정(기본 2)
+- 설치/모델 다운로드는 `Scripts/linux-port/setup-speaker-embedding.sh`:
+  - runtime venv에 `sherpa-onnx==2.0.4` 설치
+  - 모델을 `~/workspace/momo-data/runtime/linux-port/models/`에 내려받아 SHA-256 검증
 
+실측(1.89초/3.3초 실제 음성 WAV, CPU):
+
+| 확인 | 결과 |
+| --- | --- |
+| `/internal/v1/embed` (fangjun-sr-1.wav) | 192 dim, norm `1.0`, `clean_seconds=1.89`, `bucket_frames=200`, ~260ms(첫 호출 모델 로드 포함) |
+| `/internal/v1/embed` (leijun-sr-1.wav) | 192 dim, norm `1.0`, `clean_seconds=3.3`, `bucket_frames=400`, ~63ms |
+| 같은 화자 두 조각의 코사인 | ~0.9965 |
+| 다른 화자 코사인 | ~0.19 |
+| 구간 지정 `start_sec=0.2,end_sec=2.0,apply_vad=false` | 192 dim, norm `1.0`, `clean_seconds=1.8` |
+| 1초 무음 + `min_seconds=1.6` | HTTP 422 |
+| `--selftest` | `speaker.dim=192` 확인 |
+| 허브 `/v1/voiceprints/profiles/{id}/samples` | HTTP 200, `sample_count=1`, `quality.clean_seconds=1.89` (테스트 프로파일은 확인 후 삭제) |
+
+주의: CAM++ 임베딩은 Mac의 ReDimNet2+와 **벡터 공간이 다르다**. 이 허브에서 등록한 프로필은 CAM++ 기준으로 저장되므로, 나중에 `/transcribe-window`의 `speaker_embeddings`를 채울 때도 **같은 CAM++ 모델**을 써야 한다. 기존 Mac에서 등록한 ReDimNet2+ 프로필을 그대로 가져오는 경우 재등록이 필요하다. 현재 `/transcribe-window`는 여전히 `speaker_embeddings: []`를 반환하므로, 음성 지문 등록(owner 샘플 추가)은 되지만 녹음 전사에서 프로필 자동 매칭은 다화자/임베딩 포함 전사가 붙기 전까지 제한적이다.
 ## 6. 음향 태그(AudioSet AST)
 
 CoreML `AcousticContextAnalyzer`는 527개 AudioSet 라벨을 정규화해 중국어 `label`/`scene_hints`로 매핑한다(`AcousticContextAnalyzer.swift`). 리눅스에서 같은 기능을 하려면:
@@ -130,19 +164,21 @@ CoreML `AcousticContextAnalyzer`는 527개 AudioSet 라벨을 정규화해 중�
 - `ffmpeg -v error -nostdin -i <path> -f s16le -ac 1 -ar 16000 -`로 디코드
 - VAD: 30ms RMS, 10번째 백분위 바닥 +10dB(최소 -50dBFS) 임계값, 0.4초 gap merge, 0.25초 minimum
 - 전사: 파일들을 PCM으로 이어 붙여 16k mono WAV로 만들어 BuzzASR에 raw POST, 응답의 `segments`를 `start_sec/end_sec/speaker_tag:"S01"/text`로 변환. 세그먼트가 없고 `text`만 있으면 전체 구간 1개로 반환
-- `/embed`: 501, `/acoustic`: `total_windows=0`, `/unload`: `{ok:true}`
+- `/embed`: sherpa-onnx CAM++ 192-d L2 정규화 (위 5절), `/acoustic`: `total_windows=0`, `/unload`: `{ok:true}`
+- health: 모델 파일이 있으면 `redimnet_available=true`, 로드 후 `redimnet_loaded=true`, `speaker_model` 경로 포함
 - 동시 요청은 `ThreadingHTTPServer`로 처리하지만 우선순위/preemption은 없음(스파이크 한계)
 
 실측:
 
-- `--selftest`: `{"ffmpeg": true, "buzz_ok": true}`
+- `--selftest`: `{"ffmpeg": true, "buzz_ok": true, "speaker": {"exists": true, "dim": 192}}`
 - `/usr/share/sounds/alsa/Front_Left.wav` → 16k WAV 변환 후 VAD `has_speech=true`, 전사 `front left`
 - 허브 오디오 업로드 → 12초 뒤 `transcription_status`의 `done=1`, `sources`에 `[说话人 1] front left` 스팬 저장
+- 허브 `POST /v1/voiceprints/profiles` → `POST /v1/voiceprints/profiles/{id}/samples`(WAV) → 200, `sample_count=1`
 
 ## 8. 권장 순서
 
 1. **지금**: BuzzASR 브리지 + 에너지 VAD + `S01`로 한국어 단일 화자 경로를 먼저 안정화(같은 계약 유지). Silero VAD ONNX를 같은 브리지에 추가.
 2. **다화자 필요 시**: MOSS ONNX(int8) CPU를 별도 벤치마크해 60초 창이 300초 안에 드는지 확인. 들어가면 `/transcribe-window` 백엔드만 교체(BuzzASR에서 MOSS로 또는 병행).
-3. **화자 프로필/음성 지문**: ReDimNet2+ ONNX 포팅 및 기존 프로필 재등록 정책 결정.
+3. **전사 화자 매칭**: `/transcribe-window`의 `speaker_embeddings`에 같은 CAM++ 임베딩을 채워 등록 프로필 자동 매칭(또는 MOSS 화자 태그와 CAM++ 임베딩 결합). 기존 Mac ReDimNet2+ 프로필을 가져오면 재등록 정책 결정.
 4. **음향 태그**: AST ONNX + 라벨 정규화 포팅 (선택).
 5. **사전 로딩/우선순위**: 라이브 지연이 문제면 브리지에 우선순위 큐와 모델 keep-alive 추가.
